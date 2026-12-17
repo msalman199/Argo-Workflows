@@ -1,0 +1,97 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: advanced-app-test-
+  namespace: argo
+spec:
+  entrypoint: advanced-test
+  serviceAccountName: workflow-executor
+  arguments:
+    parameters:
+    - name: app-name
+      value: "sample-app"
+    - name: namespace
+      value: "default"
+  templates:
+  - name: advanced-test
+    steps:
+    - - name: health-check
+        template: check-health
+        arguments:
+          parameters:
+          - name: app-name
+            value: "{{workflow.parameters.app-name}}"
+          - name: namespace
+            value: "{{workflow.parameters.namespace}}"
+    - - name: load-test
+        template: run-load-test
+        when: "{{steps.health-check.outputs.result}} == 'healthy'"
+        arguments:
+          parameters:
+          - name: app-name
+            value: "{{workflow.parameters.app-name}}"
+          - name: namespace
+            value: "{{workflow.parameters.namespace}}"
+    - - name: notify-success
+        template: notify
+        when: "{{steps.load-test.outputs.result}} == 'passed'"
+        arguments:
+          parameters:
+          - name: message
+            value: "All tests passed for {{workflow.parameters.app-name}}"
+  
+  - name: check-health
+    inputs:
+      parameters:
+      - name: app-name
+      - name: namespace
+    script:
+      image: bitnami/kubectl:latest
+      command: [bash]
+      source: |
+        echo "Checking health of {{inputs.parameters.app-name}} in {{inputs.parameters.namespace}}"
+        kubectl wait --for=condition=available --timeout=60s deployment/{{inputs.parameters.app-name}} -n {{inputs.parameters.namespace}}
+        if [ $? -eq 0 ]; then
+          echo "healthy"
+        else
+          echo "unhealthy"
+        fi
+  
+  - name: run-load-test
+    inputs:
+      parameters:
+      - name: app-name
+      - name: namespace
+    script:
+      image: curlimages/curl:latest
+      command: [sh]
+      source: |
+        echo "Running load test for {{inputs.parameters.app-name}}"
+        SERVICE_URL="http://{{inputs.parameters.app-name}}-service.{{inputs.parameters.namespace}}.svc.cluster.local:80"
+        
+        # Simple load test - make 10 requests
+        success_count=0
+        for i in $(seq 1 10); do
+          if curl -f -s $SERVICE_URL > /dev/null; then
+            success_count=$((success_count + 1))
+          fi
+          sleep 1
+        done
+        
+        echo "Successful requests: $success_count/10"
+        if [ $success_count -ge 8 ]; then
+          echo "passed"
+        else
+          echo "failed"
+        fi
+  
+  - name: notify
+    inputs:
+      parameters:
+      - name: message
+    script:
+      image: alpine:latest
+      command: [sh]
+      source: |
+        echo "NOTIFICATION: {{inputs.parameters.message}}"
+        echo "Timestamp: $(date)"

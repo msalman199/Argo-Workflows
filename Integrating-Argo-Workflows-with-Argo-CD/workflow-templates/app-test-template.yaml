@@ -1,0 +1,78 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: app-test-template
+  namespace: argo
+spec:
+  entrypoint: test-application
+  arguments:
+    parameters:
+    - name: app-name
+    - name: namespace
+      value: "default"
+    - name: service-port
+      value: "80"
+  templates:
+  - name: test-application
+    inputs:
+      parameters:
+      - name: app-name
+      - name: namespace
+      - name: service-port
+    steps:
+    - - name: verify-deployment
+        template: verify-app
+        arguments:
+          parameters:
+          - name: app-name
+            value: "{{inputs.parameters.app-name}}"
+          - name: namespace
+            value: "{{inputs.parameters.namespace}}"
+    - - name: test-service
+        template: test-endpoint
+        arguments:
+          parameters:
+          - name: app-name
+            value: "{{inputs.parameters.app-name}}"
+          - name: namespace
+            value: "{{inputs.parameters.namespace}}"
+          - name: service-port
+            value: "{{inputs.parameters.service-port}}"
+  
+  - name: verify-app
+    inputs:
+      parameters:
+      - name: app-name
+      - name: namespace
+    script:
+      image: bitnami/kubectl:latest
+      command: [bash]
+      source: |
+        echo "Verifying deployment {{inputs.parameters.app-name}}"
+        kubectl get deployment {{inputs.parameters.app-name}} -n {{inputs.parameters.namespace}}
+        kubectl wait --for=condition=available --timeout=120s deployment/{{inputs.parameters.app-name}} -n {{inputs.parameters.namespace}}
+  
+  - name: test-endpoint
+    inputs:
+      parameters:
+      - name: app-name
+      - name: namespace
+      - name: service-port
+    script:
+      image: curlimages/curl:latest
+      command: [sh]
+      source: |
+        SERVICE_URL="http://{{inputs.parameters.app-name}}-service.{{inputs.parameters.namespace}}.svc.cluster.local:{{inputs.parameters.service-port}}"
+        echo "Testing endpoint: $SERVICE_URL"
+        
+        for i in $(seq 1 5); do
+          echo "Test attempt $i/5"
+          if curl -f -s --max-time 10 $SERVICE_URL; then
+            echo "Test passed!"
+            exit 0
+          fi
+          sleep 2
+        done
+        
+        echo "All test attempts failed"
+        exit 1

@@ -1,0 +1,50 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: performance-test-
+  namespace: argo
+spec:
+  entrypoint: performance-test
+  serviceAccountName: workflow-executor
+  parallelism: 3
+  templates:
+  - name: performance-test
+    steps:
+    - - name: concurrent-tests
+        template: load-test
+        withItems:
+        - {duration: "30s", concurrent: "5"}
+        - {duration: "30s", concurrent: "10"}
+        - {duration: "30s", concurrent: "15"}
+  
+  - name: load-test
+    inputs:
+      parameters:
+      - name: duration
+        value: "{{item.duration}}"
+      - name: concurrent
+        value: "{{item.concurrent}}"
+    script:
+      image: curlimages/curl:latest
+      command: [sh]
+      source: |
+        echo "Running load test with {{inputs.parameters.concurrent}} concurrent requests for {{inputs.parameters.duration}}"
+        SERVICE_URL="http://sample-app-service.default.svc.cluster.local:80"
+        
+        # Simple concurrent load test
+        end_time=$(($(date +%s) + $(echo {{inputs.parameters.duration}} | sed 's/s//')))
+        success_count=0
+        total_count=0
+        
+        while [ $(date +%s) -lt $end_time ]; do
+          for i in $(seq 1 {{inputs.parameters.concurrent}}); do
+            if curl -f -s --max-time 5 $SERVICE_URL > /dev/null 2>&1; then
+              success_count=$((success_count + 1))
+            fi
+            total_count=$((total_count + 1))
+          done
+          sleep 1
+        done
+        
+        success_rate=$((success_count * 100 / total_count))
+        echo "Results: $success_count/$total_count successful requests ($success_rate% success rate)"
