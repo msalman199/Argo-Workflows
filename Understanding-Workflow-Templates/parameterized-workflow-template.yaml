@@ -1,0 +1,40 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: parameterized-workflow-template
+  namespace: argo
+spec:
+  entrypoint: main
+  serviceAccountName: workflow-executor
+  arguments:
+    parameters:
+    - name: message
+      value: "Default message"
+    - name: delay
+      value: "5"
+      
+  templates:
+  - name: main
+    inputs:
+      parameters:
+      - name: message
+      - name: delay
+    steps:
+    - - name: print-message
+        template: print-template
+        arguments:
+          parameters:
+          - name: msg
+            value: "{{inputs.parameters.message}}"
+          - name: wait-time
+            value: "{{inputs.parameters.delay}}"
+            
+  - name: print-template
+    inputs:
+      parameters:
+      - name: msg
+      - name: wait-time
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Message: {{inputs.parameters.msg}}'; sleep {{inputs.parameters.wait-time}}; echo 'Task completed!'"]

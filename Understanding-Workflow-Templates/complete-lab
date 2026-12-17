@@ -1,0 +1,729 @@
+Lab 2: Understanding Workflow Templates
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Understand the concept and structure of workflow templates in Kubernetes
+Create and configure basic workflow templates using Argo Workflows
+Define tasks with dependencies and execution order
+Deploy and test workflow templates in a Kubernetes cluster
+Monitor workflow execution and troubleshoot common issues
+Implement parameterized workflows for reusability
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML syntax and structure
+Basic command-line interface experience
+Understanding of containerization concepts
+Knowledge of Linux file system navigation
+Lab Environment Setup
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated environment. The provided Linux machine is bare metal with no pre-installed tools, so you will install all required tools during this lab.
+
+Task 1: Environment Preparation and Tool Installation
+Subtask 1.1: Install Required Tools
+First, update your system and install necessary packages:
+
+# Update package manager
+sudo apt update && sudo apt upgrade -y
+
+# Install curl, wget, and other utilities
+sudo apt install -y curl wget git vim nano
+
+# Install Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify Docker installation
+docker --version
+Subtask 1.2: Install kubectl
+Install the Kubernetes command-line tool:
+
+# Download kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+
+# Make it executable and move to PATH
+chmod +x kubectl
+sudo mv kubectl /usr/local/bin/
+
+# Verify installation
+kubectl version --client
+Subtask 1.3: Install kind (Kubernetes in Docker)
+Install kind to create a local Kubernetes cluster:
+
+# Download and install kind
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Verify installation
+kind version
+Subtask 1.4: Create Local Kubernetes Cluster
+Create a single-node Kubernetes cluster:
+
+# Create cluster configuration file
+cat << EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30000
+    hostPort: 30000
+    protocol: TCP
+EOF
+
+# Create the cluster
+kind create cluster --config=kind-config.yaml --name=workflow-lab
+
+# Verify cluster is running
+kubectl cluster-info
+kubectl get nodes
+Task 2: Install and Configure Argo Workflows
+Subtask 2.1: Install Argo Workflows
+Deploy Argo Workflows to your Kubernetes cluster:
+
+# Create namespace for Argo Workflows
+kubectl create namespace argo
+
+# Install Argo Workflows
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/install.yaml
+
+# Wait for pods to be ready
+kubectl wait --for=condition=Ready pods --all -n argo --timeout=300s
+
+# Verify installation
+kubectl get pods -n argo
+Subtask 2.2: Install Argo CLI
+Download and install the Argo CLI tool:
+
+# Download Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/argo-linux-amd64.gz
+
+# Extract and install
+gunzip argo-linux-amd64.gz
+chmod +x argo-linux-amd64
+sudo mv argo-linux-amd64 /usr/local/bin/argo
+
+# Verify installation
+argo version
+Subtask 2.3: Configure Service Account
+Create a service account with proper permissions:
+
+# Create service account
+kubectl create serviceaccount workflow-executor -n argo
+
+# Create role binding
+cat << EOF | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: workflow-executor-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argo-workflow-role
+subjects:
+- kind: ServiceAccount
+  name: workflow-executor
+  namespace: argo
+EOF
+Task 3: Create Basic Workflow Templates
+Subtask 3.1: Create Your First Workflow Template
+Create a simple workflow template that demonstrates basic concepts:
+
+# Create workflow template file
+cat << EOF > basic-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: basic-workflow-template
+  namespace: argo
+spec:
+  entrypoint: main
+  serviceAccountName: workflow-executor
+  templates:
+  - name: main
+    steps:
+    - - name: step1
+        template: hello-world
+    - - name: step2
+        template: goodbye-world
+        
+  - name: hello-world
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Hello, World! This is step 1'; sleep 5"]
+      
+  - name: goodbye-world
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Goodbye, World! This is step 2'; sleep 3"]
+EOF
+
+# Apply the workflow template
+kubectl apply -f basic-workflow-template.yaml
+
+# Verify template creation
+kubectl get workflowtemplates -n argo
+Subtask 3.2: Create Parameterized Workflow Template
+Create a more advanced template with parameters:
+
+# Create parameterized workflow template
+cat << EOF > parameterized-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: parameterized-workflow-template
+  namespace: argo
+spec:
+  entrypoint: main
+  serviceAccountName: workflow-executor
+  arguments:
+    parameters:
+    - name: message
+      value: "Default message"
+    - name: delay
+      value: "5"
+      
+  templates:
+  - name: main
+    inputs:
+      parameters:
+      - name: message
+      - name: delay
+    steps:
+    - - name: print-message
+        template: print-template
+        arguments:
+          parameters:
+          - name: msg
+            value: "{{inputs.parameters.message}}"
+          - name: wait-time
+            value: "{{inputs.parameters.delay}}"
+            
+  - name: print-template
+    inputs:
+      parameters:
+      - name: msg
+      - name: wait-time
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Message: {{inputs.parameters.msg}}'; sleep {{inputs.parameters.wait-time}}; echo 'Task completed!'"]
+EOF
+
+# Apply the parameterized template
+kubectl apply -f parameterized-workflow-template.yaml
+
+# Verify template creation
+kubectl get workflowtemplates -n argo
+Task 4: Define Tasks and Dependencies
+Subtask 4.1: Create Workflow with Sequential Dependencies
+Create a workflow template that demonstrates sequential task execution:
+
+# Create sequential workflow template
+cat << EOF > sequential-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: sequential-workflow-template
+  namespace: argo
+spec:
+  entrypoint: sequential-tasks
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: sequential-tasks
+    steps:
+    - - name: initialize
+        template: init-task
+    - - name: process-data
+        template: process-task
+    - - name: validate-results
+        template: validate-task
+    - - name: cleanup
+        template: cleanup-task
+        
+  - name: init-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Initializing system...'; mkdir -p /tmp/workflow-data; echo 'System initialized' > /tmp/workflow-data/status.txt; sleep 2"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: process-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Processing data...'; cat /tmp/workflow-data/status.txt; echo 'Data processed successfully' >> /tmp/workflow-data/status.txt; sleep 3"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: validate-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Validating results...'; cat /tmp/workflow-data/status.txt; echo 'Validation completed' >> /tmp/workflow-data/status.txt; sleep 2"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: cleanup-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Cleaning up...'; cat /tmp/workflow-data/status.txt; echo 'Cleanup completed'; rm -rf /tmp/workflow-data/*"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  volumeClaimTemplates:
+  - metadata:
+      name: shared-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 1Gi
+EOF
+
+# Apply the sequential workflow template
+kubectl apply -f sequential-workflow-template.yaml
+Subtask 4.2: Create Workflow with Parallel Dependencies
+Create a workflow template with parallel task execution:
+
+# Create parallel workflow template
+cat << EOF > parallel-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: parallel-workflow-template
+  namespace: argo
+spec:
+  entrypoint: parallel-tasks
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: parallel-tasks
+    steps:
+    - - name: setup
+        template: setup-task
+    - - name: task-a
+        template: parallel-task-a
+      - name: task-b
+        template: parallel-task-b
+      - name: task-c
+        template: parallel-task-c
+    - - name: aggregate
+        template: aggregate-task
+        
+  - name: setup-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Setting up parallel execution environment...'; sleep 2"]
+      
+  - name: parallel-task-a
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task A...'; sleep 5; echo 'Task A completed'"]
+      
+  - name: parallel-task-b
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task B...'; sleep 7; echo 'Task B completed'"]
+      
+  - name: parallel-task-c
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task C...'; sleep 3; echo 'Task C completed'"]
+      
+  - name: aggregate-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Aggregating results from parallel tasks...'; sleep 2; echo 'All parallel tasks completed successfully'"]
+EOF
+
+# Apply the parallel workflow template
+kubectl apply -f parallel-workflow-template.yaml
+Subtask 4.3: Create Complex Dependency Workflow
+Create a workflow with conditional dependencies:
+
+# Create conditional workflow template
+cat << EOF > conditional-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: conditional-workflow-template
+  namespace: argo
+spec:
+  entrypoint: conditional-flow
+  serviceAccountName: workflow-executor
+  arguments:
+    parameters:
+    - name: environment
+      value: "development"
+      
+  templates:
+  - name: conditional-flow
+    inputs:
+      parameters:
+      - name: environment
+    steps:
+    - - name: check-environment
+        template: environment-check
+        arguments:
+          parameters:
+          - name: env
+            value: "{{inputs.parameters.environment}}"
+    - - name: dev-deployment
+        template: dev-deploy
+        when: "{{steps.check-environment.outputs.result}} == development"
+      - name: prod-deployment
+        template: prod-deploy
+        when: "{{steps.check-environment.outputs.result}} == production"
+    - - name: post-deployment
+        template: post-deploy-check
+        
+  - name: environment-check
+    inputs:
+      parameters:
+      - name: env
+    script:
+      image: alpine:3.18
+      command: [sh]
+      source: |
+        echo "Checking environment: {{inputs.parameters.env}}"
+        echo "{{inputs.parameters.env}}"
+        
+  - name: dev-deploy
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Deploying to development environment...'; sleep 3; echo 'Development deployment completed'"]
+      
+  - name: prod-deploy
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Deploying to production environment...'; sleep 5; echo 'Production deployment completed'"]
+      
+  - name: post-deploy-check
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Running post-deployment checks...'; sleep 2; echo 'All checks passed'"]
+EOF
+
+# Apply the conditional workflow template
+kubectl apply -f conditional-workflow-template.yaml
+Task 5: Test Workflows in Kubernetes Cluster
+Subtask 5.1: Execute Basic Workflow
+Run and monitor the basic workflow template:
+
+# Submit the basic workflow
+argo submit -n argo --from workflowtemplate/basic-workflow-template --name basic-workflow-run-1
+
+# Watch the workflow execution
+argo watch -n argo basic-workflow-run-1
+
+# Get workflow status
+argo get -n argo basic-workflow-run-1
+
+# View workflow logs
+argo logs -n argo basic-workflow-run-1
+Subtask 5.2: Execute Parameterized Workflow
+Run the parameterized workflow with custom parameters:
+
+# Submit parameterized workflow with custom parameters
+argo submit -n argo --from workflowtemplate/parameterized-workflow-template \
+  --parameter message="Hello from Lab 2!" \
+  --parameter delay="3" \
+  --name param-workflow-run-1
+
+# Monitor execution
+argo watch -n argo param-workflow-run-1
+
+# View logs
+argo logs -n argo param-workflow-run-1
+Subtask 5.3: Execute Sequential Workflow
+Test the sequential workflow with dependencies:
+
+# Submit sequential workflow
+argo submit -n argo --from workflowtemplate/sequential-workflow-template --name sequential-workflow-run-1
+
+# Monitor the sequential execution
+argo watch -n argo sequential-workflow-run-1
+
+# Check the execution order in logs
+argo logs -n argo sequential-workflow-run-1
+Subtask 5.4: Execute Parallel Workflow
+Test the parallel workflow execution:
+
+# Submit parallel workflow
+argo submit -n argo --from workflowtemplate/parallel-workflow-template --name parallel-workflow-run-1
+
+# Monitor parallel execution
+argo watch -n argo parallel-workflow-run-1
+
+# Observe parallel execution in logs
+argo logs -n argo parallel-workflow-run-1
+Subtask 5.5: Execute Conditional Workflow
+Test the conditional workflow with different parameters:
+
+# Test with development environment
+argo submit -n argo --from workflowtemplate/conditional-workflow-template \
+  --parameter environment="development" \
+  --name conditional-dev-run-1
+
+# Monitor execution
+argo watch -n argo conditional-dev-run-1
+
+# Test with production environment
+argo submit -n argo --from workflowtemplate/conditional-workflow-template \
+  --parameter environment="production" \
+  --name conditional-prod-run-1
+
+# Monitor execution
+argo watch -n argo conditional-prod-run-1
+
+# Compare the different execution paths
+argo logs -n argo conditional-dev-run-1
+argo logs -n argo conditional-prod-run-1
+Task 6: Monitor and Troubleshoot Workflows
+Subtask 6.1: List and Inspect Workflows
+Learn to monitor workflow execution:
+
+# List all workflows
+argo list -n argo
+
+# Get detailed information about a specific workflow
+argo get -n argo basic-workflow-run-1
+
+# View workflow in YAML format
+argo get -n argo basic-workflow-run-1 -o yaml
+
+# Check workflow status
+kubectl get workflows -n argo
+Subtask 6.2: Access Workflow Logs
+Examine workflow execution logs:
+
+# View logs for entire workflow
+argo logs -n argo sequential-workflow-run-1
+
+# View logs for specific step
+argo logs -n argo sequential-workflow-run-1 -c init-task
+
+# Follow logs in real-time
+argo logs -n argo parallel-workflow-run-1 -f
+Subtask 6.3: Debug Failed Workflows
+Create a workflow that will fail to demonstrate debugging:
+
+# Create a failing workflow template
+cat << EOF > failing-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: failing-workflow-template
+  namespace: argo
+spec:
+  entrypoint: failing-task
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: failing-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'This task will fail...'; exit 1"]
+EOF
+
+# Apply and run the failing workflow
+kubectl apply -f failing-workflow-template.yaml
+argo submit -n argo --from workflowtemplate/failing-workflow-template --name failing-workflow-run-1
+
+# Debug the failed workflow
+argo get -n argo failing-workflow-run-1
+argo logs -n argo failing-workflow-run-1
+
+# Check pod events for more details
+kubectl describe pod -n argo -l workflows.argoproj.io/workflow=failing-workflow-run-1
+Subtask 6.4: Clean Up Workflows
+Learn to manage workflow lifecycle:
+
+# Delete specific workflow
+argo delete -n argo basic-workflow-run-1
+
+# Delete multiple workflows
+argo delete -n argo param-workflow-run-1 sequential-workflow-run-1
+
+# Delete all completed workflows
+argo delete -n argo --completed
+
+# List remaining workflows
+argo list -n argo
+Task 7: Advanced Workflow Features
+Subtask 7.1: Create Workflow with Artifacts
+Create a workflow that handles file artifacts:
+
+# Create artifact workflow template
+cat << EOF > artifact-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: artifact-workflow-template
+  namespace: argo
+spec:
+  entrypoint: artifact-flow
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: artifact-flow
+    steps:
+    - - name: generate-artifact
+        template: generate-file
+    - - name: process-artifact
+        template: process-file
+        arguments:
+          artifacts:
+          - name: input-file
+            from: "{{steps.generate-artifact.outputs.artifacts.generated-file}}"
+            
+  - name: generate-file
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Creating data file...'; echo 'Sample data for processing' > /tmp/data.txt; cat /tmp/data.txt"]
+    outputs:
+      artifacts:
+      - name: generated-file
+        path: /tmp/data.txt
+        
+  - name: process-file
+    inputs:
+      artifacts:
+      - name: input-file
+        path: /tmp/input.txt
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Processing input file...'; cat /tmp/input.txt; echo 'File processed successfully'"]
+EOF
+
+# Apply and test artifact workflow
+kubectl apply -f artifact-workflow-template.yaml
+argo submit -n argo --from workflowtemplate/artifact-workflow-template --name artifact-workflow-run-1
+argo watch -n argo artifact-workflow-run-1
+Subtask 7.2: Create Workflow with Retry Logic
+Create a workflow with retry mechanisms:
+
+# Create retry workflow template
+cat << EOF > retry-workflow-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: retry-workflow-template
+  namespace: argo
+spec:
+  entrypoint: retry-task
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: retry-task
+    retryStrategy:
+      limit: 3
+      retryPolicy: "Always"
+      backoff:
+        duration: "5s"
+        factor: 2
+        maxDuration: "1m"
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Attempting task...'; if [ $((RANDOM % 3)) -eq 0 ]; then echo 'Success!'; else echo 'Failed, will retry...'; exit 1; fi"]
+EOF
+
+# Apply and test retry workflow
+kubectl apply -f retry-workflow-template.yaml
+argo submit -n argo --from workflowtemplate/retry-workflow-template --name retry-workflow-run-1
+argo watch -n argo retry-workflow-run-1
+Troubleshooting Common Issues
+Issue 1: Workflow Pods Not Starting
+Symptoms: Workflows remain in pending state
+
+Solutions:
+
+# Check node resources
+kubectl describe nodes
+
+# Check pod events
+kubectl get events -n argo --sort-by='.lastTimestamp'
+
+# Verify service account permissions
+kubectl get serviceaccount workflow-executor -n argo -o yaml
+Issue 2: Permission Denied Errors
+Symptoms: Workflows fail with permission errors
+
+Solutions:
+
+# Check and update RBAC permissions
+kubectl get clusterrolebinding workflow-executor-binding -o yaml
+
+# Recreate service account if needed
+kubectl delete serviceaccount workflow-executor -n argo
+kubectl create serviceaccount workflow-executor -n argo
+Issue 3: Template Not Found
+Symptoms: Error submitting workflows from templates
+
+Solutions:
+
+# Verify template exists
+kubectl get workflowtemplates -n argo
+
+# Check template syntax
+kubectl describe workflowtemplate basic-workflow-template -n argo
+Lab Summary and Key Takeaways
+What You Accomplished
+In this lab, you successfully:
+
+Set up a complete workflow environment by installing Kubernetes, Argo Workflows, and necessary CLI tools on a single Linux machine
+Created multiple types of workflow templates including basic, parameterized, sequential, parallel, and conditional workflows
+Implemented task dependencies using different execution patterns and learned how to control workflow flow
+Tested workflows in a real Kubernetes cluster and monitored their execution using various Argo CLI commands
+Explored advanced features such as artifacts, retry logic, and conditional execution
+Learned troubleshooting techniques for common workflow issues and debugging failed executions
+Key Concepts Mastered
+Workflow Templates: Reusable workflow definitions that can be instantiated multiple times with different parameters
+Task Dependencies: Understanding how to create sequential, parallel, and conditional task execution patterns
+Parameterization: Making workflows flexible and reusable through input parameters
+Artifact Management: Passing data between workflow steps using artifacts
+Error Handling: Implementing retry strategies and debugging failed workflows
+Monitoring and Observability: Using Argo CLI tools to monitor workflow execution and troubleshoot issues
+Why This Matters
+Workflow templates are fundamental to creating robust, scalable automation pipelines. The skills you developed in this lab are directly applicable to:
+
+CI/CD Pipelines: Automating software build, test, and deployment processes
+Data Processing: Creating complex data transformation and analysis workflows
+Infrastructure Automation: Orchestrating infrastructure provisioning and configuration tasks
+Machine Learning: Building ML training and inference pipelines
+Business Process Automation: Automating complex business workflows with multiple dependencies
+Next Steps
+To continue building on this foundation:
+
+Explore more advanced Argo Workflows features like DAG templates and workflow of workflows
+Integrate workflows with external systems using HTTP templates and webhooks
+Implement workflow security best practices and resource management
+Learn about workflow scheduling and event-driven execution
+Practice creating real-world automation scenarios using the concepts learned in this lab
+The workflow orchestration skills you have developed provide a solid foundation for building sophisticated automation solutions in modern cloud-native environments.

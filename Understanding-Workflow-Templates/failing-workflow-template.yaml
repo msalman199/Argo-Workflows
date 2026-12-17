@@ -1,0 +1,15 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: failing-workflow-template
+  namespace: argo
+spec:
+  entrypoint: failing-task
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: failing-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'This task will fail...'; exit 1"]

@@ -1,0 +1,40 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: artifact-workflow-template
+  namespace: argo
+spec:
+  entrypoint: artifact-flow
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: artifact-flow
+    steps:
+    - - name: generate-artifact
+        template: generate-file
+    - - name: process-artifact
+        template: process-file
+        arguments:
+          artifacts:
+          - name: input-file
+            from: "{{steps.generate-artifact.outputs.artifacts.generated-file}}"
+            
+  - name: generate-file
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Creating data file...'; echo 'Sample data for processing' > /tmp/data.txt; cat /tmp/data.txt"]
+    outputs:
+      artifacts:
+      - name: generated-file
+        path: /tmp/data.txt
+        
+  - name: process-file
+    inputs:
+      artifacts:
+      - name: input-file
+        path: /tmp/input.txt
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Processing input file...'; cat /tmp/input.txt; echo 'File processed successfully'"]

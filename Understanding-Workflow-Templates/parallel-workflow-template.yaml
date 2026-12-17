@@ -1,0 +1,52 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: parallel-workflow-template
+  namespace: argo
+spec:
+  entrypoint: parallel-tasks
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: parallel-tasks
+    steps:
+    - - name: setup
+        template: setup-task
+    - - name: task-a
+        template: parallel-task-a
+      - name: task-b
+        template: parallel-task-b
+      - name: task-c
+        template: parallel-task-c
+    - - name: aggregate
+        template: aggregate-task
+        
+  - name: setup-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Setting up parallel execution environment...'; sleep 2"]
+      
+  - name: parallel-task-a
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task A...'; sleep 5; echo 'Task A completed'"]
+      
+  - name: parallel-task-b
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task B...'; sleep 7; echo 'Task B completed'"]
+      
+  - name: parallel-task-c
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Executing Task C...'; sleep 3; echo 'Task C completed'"]
+      
+  - name: aggregate-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Aggregating results from parallel tasks...'; sleep 2; echo 'All parallel tasks completed successfully'"]

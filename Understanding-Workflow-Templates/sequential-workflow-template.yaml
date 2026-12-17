@@ -1,0 +1,65 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: sequential-workflow-template
+  namespace: argo
+spec:
+  entrypoint: sequential-tasks
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: sequential-tasks
+    steps:
+    - - name: initialize
+        template: init-task
+    - - name: process-data
+        template: process-task
+    - - name: validate-results
+        template: validate-task
+    - - name: cleanup
+        template: cleanup-task
+        
+  - name: init-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Initializing system...'; mkdir -p /tmp/workflow-data; echo 'System initialized' > /tmp/workflow-data/status.txt; sleep 2"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: process-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Processing data...'; cat /tmp/workflow-data/status.txt; echo 'Data processed successfully' >> /tmp/workflow-data/status.txt; sleep 3"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: validate-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Validating results...'; cat /tmp/workflow-data/status.txt; echo 'Validation completed' >> /tmp/workflow-data/status.txt; sleep 2"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  - name: cleanup-task
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Cleaning up...'; cat /tmp/workflow-data/status.txt; echo 'Cleanup completed'; rm -rf /tmp/workflow-data/*"]
+      volumeMounts:
+      - name: shared-data
+        mountPath: /tmp/workflow-data
+        
+  volumeClaimTemplates:
+  - metadata:
+      name: shared-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 1Gi

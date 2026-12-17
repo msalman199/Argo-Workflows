@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: retry-workflow-template
+  namespace: argo
+spec:
+  entrypoint: retry-task
+  serviceAccountName: workflow-executor
+  
+  templates:
+  - name: retry-task
+    retryStrategy:
+      limit: 3
+      retryPolicy: "Always"
+      backoff:
+        duration: "5s"
+        factor: 2
+        maxDuration: "1m"
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Attempting task...'; if [ 2 -eq 0 ]; then echo 'Success!'; else echo 'Failed, will retry...'; exit 1; fi"]

@@ -1,0 +1,62 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: conditional-workflow-template
+  namespace: argo
+spec:
+  entrypoint: conditional-flow
+  serviceAccountName: workflow-executor
+  arguments:
+    parameters:
+    - name: environment
+      value: "development"
+      
+  templates:
+  - name: conditional-flow
+    inputs:
+      parameters:
+      - name: environment
+    steps:
+    - - name: check-environment
+        template: environment-check
+        arguments:
+          parameters:
+          - name: env
+            value: "{{inputs.parameters.environment}}"
+    - - name: dev-deployment
+        template: dev-deploy
+        when: "{{steps.check-environment.outputs.result}} == development"
+      - name: prod-deployment
+        template: prod-deploy
+        when: "{{steps.check-environment.outputs.result}} == production"
+    - - name: post-deployment
+        template: post-deploy-check
+        
+  - name: environment-check
+    inputs:
+      parameters:
+      - name: env
+    script:
+      image: alpine:3.18
+      command: [sh]
+      source: |
+        echo "Checking environment: {{inputs.parameters.env}}"
+        echo "{{inputs.parameters.env}}"
+        
+  - name: dev-deploy
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Deploying to development environment...'; sleep 3; echo 'Development deployment completed'"]
+      
+  - name: prod-deploy
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Deploying to production environment...'; sleep 5; echo 'Production deployment completed'"]
+      
+  - name: post-deploy-check
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Running post-deployment checks...'; sleep 2; echo 'All checks passed'"]

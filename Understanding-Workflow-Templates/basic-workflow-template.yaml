@@ -1,0 +1,27 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: basic-workflow-template
+  namespace: argo
+spec:
+  entrypoint: main
+  serviceAccountName: workflow-executor
+  templates:
+  - name: main
+    steps:
+    - - name: step1
+        template: hello-world
+    - - name: step2
+        template: goodbye-world
+        
+  - name: hello-world
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Hello, World! This is step 1'; sleep 5"]
+      
+  - name: goodbye-world
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Goodbye, World! This is step 2'; sleep 3"]
