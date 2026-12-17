@@ -1,0 +1,424 @@
+Lab: Creating and Orchestrating Directed Acyclic Graphs (DAGs) with Apache Airflow
+Objectives
+By the end of this lab, you will be able to:
+
+Explain the core concepts of Directed Acyclic Graphs (DAGs) in workflow orchestration
+Install and configure Apache Airflow in a local development environment
+Design a DAG with sequential and parallel task dependencies using PythonOperator and BashOperator
+Trigger, monitor, and inspect DAG runs from the command line
+Debug common DAG loading and execution issues using diagnostic scripts
+Prerequisites
+Before starting this lab, you should have:
+
+Basic familiarity with Linux command line operations
+Basic Python programming knowledge
+Understanding of task dependency concepts (what it means for one task to depend on another)
+This lab uses a Linux environment (a fresh Al Nafi cloud machine or any Ubuntu-based system) with no pre-installed tools. All required software is installed during the lab. Required installations are covered in Task 1, and include:
+
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv build-essential libssl-dev libffi-dev python3-dev
+Apache Airflow and its Python dependencies will be installed inside a virtual environment in Task 1.
+
+Task 1: Environment Setup and Apache Airflow Installation
+Subtask 1.1: Install System Dependencies
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv build-essential libssl-dev libffi-dev python3-dev
+
+python3 --version
+pip3 --version
+Deliverable: The python3 --version command prints a version of 3.8 or higher, and pip3 --version prints a valid pip version, confirming the base toolchain is ready.
+
+Subtask 1.2: Create a Virtual Environment and Install Airflow
+Airflow requires a constraints file matching your Python version to avoid dependency conflicts.
+
+python3 -m venv ~/airflow_env
+source ~/airflow_env/bin/activate
+pip install --upgrade pip
+
+export AIRFLOW_HOME=~/airflow
+AIRFLOW_VERSION=2.7.3
+PYTHON_VERSION="$(python --version | cut -d " " -f 2 | cut -d "." -f 1-2)"
+CONSTRAINT_URL="https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
+
+pip install "apache-airflow==${AIRFLOW_VERSION}" --constraint "${CONSTRAINT_URL}"
+pip install pandas
+Note: keep AIRFLOW_HOME and the virtual environment active (source ~/airflow_env/bin/activate) in every new terminal session used for the rest of this lab.
+
+Subtask 1.3: Initialize the Airflow Database and Create a User
+export AIRFLOW_HOME=~/airflow
+airflow db migrate
+
+airflow users create \
+    --username admin \
+    --firstname Admin \
+    --lastname User \
+    --role Admin \
+    --email admin@example.com \
+    --password admin123
+Deliverable: The command outputs User "admin" created with role "Admin", and the metadata database file exists at ~/airflow/airflow.db. Verify with:
+
+ls -la ~/airflow/airflow.db
+You should see the file listed with a non-zero size.
+
+Task 2: Design a DAG with Parallel Task Dependencies
+Subtask 2.1: Create the DAGs Directory and a Data Folder
+mkdir -p ~/airflow/dags
+mkdir -p ~/airflow/data
+Subtask 2.2: Write a Data Processing DAG
+This DAG generates a small CSV dataset, validates it, then fans out into two parallel Python tasks and one parallel Bash task, before joining back into a final reporting task. This models a common real-world pattern: independent analyses that can run concurrently once a shared precondition (validated data) is satisfied.
+
+cat > ~/airflow/dags/data_processing_dag.py << 'EOF'
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.operators.bash import BashOperator
+from airflow.operators.empty import EmptyOperator
+import pandas as pd
+import random
+import os
+
+DATA_DIR = os.path.expanduser("~/airflow/data")
+
+default_args = {
+    "owner": "data_team",
+    "depends_on_past": False,
+    "start_date": datetime(2024, 1, 1),
+    "email_on_failure": False,
+    "email_on_retry": False,
+    "retries": 1,
+    "retry_delay": timedelta(minutes=5),
+}
+
+dag = DAG(
+    "data_processing_pipeline",
+    default_args=default_args,
+    description="A data processing pipeline demonstrating parallel task execution",
+    schedule_interval=None,
+    catchup=False,
+    tags=["data", "processing", "parallel"],
+)
+
+
+def generate_sample_data(**context):
+    random.seed(42)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    data = {
+        "id": range(1, 501),
+        "name": [f"user_{i}" for i in range(1, 501)],
+        "age": [random.randint(18, 80) for _ in range(500)],
+        "salary": [random.randint(30000, 150000) for _ in range(500)],
+        "department": [random.choice(["IT", "HR", "Finance", "Marketing"]) for _ in range(500)],
+    }
+    df = pd.DataFrame(data)
+    df.to_csv(os.path.join(DATA_DIR, "raw_data.csv"), index=False)
+    print(f"Generated {len(df)} records")
+
+
+def validate_data(**context):
+    df = pd.read_csv(os.path.join(DATA_DIR, "raw_data.csv"))
+    results = {
+        "total_records": len(df),
+        "null_values": int(df.isnull().sum().sum()),
+        "duplicate_records": int(df.duplicated().sum()),
+        "age_range_valid": bool(((df["age"] >= 18) & (df["age"] <= 80)).all()),
+    }
+    with open(os.path.join(DATA_DIR, "validation_results.txt"), "w") as f:
+        for key, value in results.items():
+            f.write(f"{key}: {value}\n")
+    print(f"Validation results: {results}")
+    if results["null_values"] > 0 or results["duplicate_records"] > 0:
+        raise ValueError("Data validation failed: nulls or duplicates detected")
+
+
+def process_demographics(**context):
+    df = pd.read_csv(os.path.join(DATA_DIR, "raw_data.csv"))
+    avg_age = df["age"].mean()
+    pd.DataFrame(
+        [{"metric": "average_age", "value": avg_age}, {"metric": "total_employees", "value": len(df)}]
+    ).to_csv(os.path.join(DATA_DIR, "demographics.csv"), index=False)
+    print(f"Demographics processed: average age {avg_age:.2f}")
+
+
+def process_salary_analysis(**context):
+    df = pd.read_csv(os.path.join(DATA_DIR, "raw_data.csv"))
+    avg_salary = df["salary"].mean()
+    median_salary = df["salary"].median()
+    pd.DataFrame(
+        [{"metric": "average_salary", "value": avg_salary}, {"metric": "median_salary", "value": median_salary}]
+    ).to_csv(os.path.join(DATA_DIR, "salary_analysis.csv"), index=False)
+    print(f"Salary analysis completed: average salary {avg_salary:.2f}")
+
+
+def generate_reports(**context):
+    demographics = pd.read_csv(os.path.join(DATA_DIR, "demographics.csv"))
+    salary = pd.read_csv(os.path.join(DATA_DIR, "salary_analysis.csv"))
+
+    total_employees = demographics.loc[demographics["metric"] == "total_employees", "value"].iloc[0]
+    avg_age = demographics.loc[demographics["metric"] == "average_age", "value"].iloc[0]
+    avg_salary = salary.loc[salary["metric"] == "average_salary", "value"].iloc[0]
+    median_salary = salary.loc[salary["metric"] == "median_salary", "value"].iloc[0]
+
+    report = (
+        "DATA PROCESSING PIPELINE REPORT\n"
+        "===============================\n"
+        f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"Total employees processed: {int(total_employees)}\n"
+        f"Average age: {avg_age:.2f} years\n"
+        f"Average salary: {avg_salary:.2f}\n"
+        f"Median salary: {median_salary:.2f}\n"
+        "Pipeline executed successfully with parallel processing.\n"
+    )
+    with open(os.path.join(DATA_DIR, "final_report.txt"), "w") as f:
+        f.write(report)
+    print("Final report generated successfully")
+
+
+start_task = EmptyOperator(task_id="start_pipeline", dag=dag)
+
+generate_data_task = PythonOperator(
+    task_id="generate_sample_data", python_callable=generate_sample_data, dag=dag
+)
+
+validate_data_task = PythonOperator(
+    task_id="validate_data", python_callable=validate_data, dag=dag
+)
+
+process_demographics_task = PythonOperator(
+    task_id="process_demographics", python_callable=process_demographics, dag=dag
+)
+
+process_salary_task = PythonOperator(
+    task_id="process_salary_analysis", python_callable=process_salary_analysis, dag=dag
+)
+
+system_check_task = BashOperator(
+    task_id="system_health_check",
+    bash_command=(
+        'echo "System Health Check Report" > ~/airflow/data/system_health.txt && '
+        'echo "Timestamp: $(date)" >> ~/airflow/data/system_health.txt && '
+        'df -h >> ~/airflow/data/system_health.txt && '
+        'echo "Health check completed"'
+    ),
+    dag=dag,
+)
+
+generate_reports_task = PythonOperator(
+    task_id="generate_final_reports", python_callable=generate_reports, dag=dag
+)
+
+end_task = EmptyOperator(task_id="end_pipeline", dag=dag)
+
+start_task >> generate_data_task >> validate_data_task
+validate_data_task >> [process_demographics_task, process_salary_task, system_check_task]
+[process_demographics_task, process_salary_task, system_check_task] >> generate_reports_task >> end_task
+EOF
+Deliverable: The file ~/airflow/dags/data_processing_dag.py exists and contains the full script above. Confirm with cat ~/airflow/dags/data_processing_dag.py | wc -l, which should report roughly 110-130 lines.
+
+Subtask 2.3: Validate DAG Syntax and Structure
+source ~/airflow_env/bin/activate
+export AIRFLOW_HOME=~/airflow
+
+python3 -m py_compile ~/airflow/dags/data_processing_dag.py
+echo "Syntax check exit code: $?"
+
+airflow dags list
+Deliverable: The syntax check prints Syntax check exit code: 0, and airflow dags list shows data_processing_pipeline in the output table under the dag_id column, confirming Airflow parsed the file without import errors.
+
+Task 3: Orchestrate and Monitor DAG Execution
+Subtask 3.1: Verify DAG Structure and Dependency Graph
+Before running services, confirm the DAG's task graph matches the intended design.
+
+source ~/airflow_env/bin/activate
+export AIRFLOW_HOME=~/airflow
+
+airflow tasks list data_processing_pipeline --tree
+Deliverable: The tree output lists all seven tasks (start_pipeline, generate_sample_data, validate_data, process_demographics, process_salary_analysis, system_health_check, generate_final_reports, end_pipeline) with indentation showing process_demographics, process_salary_analysis, and system_health_check as siblings nested under validate_data.
+
+Subtask 3.2: Test the DAG End to End
+Airflow's dags test command runs a full DAG locally without needing the webserver or scheduler running, which is ideal for this lab environment.
+
+source ~/airflow_env/bin/activate
+export AIRFLOW_HOME=~/airflow
+
+airflow dags test data_processing_pipeline 2024-01-01
+Deliverable: The command output ends with log lines indicating each task ran and the DAG run finished (look for Marking run and state success messages, or absence of Task instance ... failed errors). Confirm output files were created:
+
+ls -la ~/airflow/data/
+cat ~/airflow/data/final_report.txt
+You should see raw_data.csv, validation_results.txt, demographics.csv, salary_analysis.csv, system_health.txt, and final_report.txt, and the report file should contain the "DATA PROCESSING PIPELINE REPORT" header with populated summary statistics.
+
+Subtask 3.3: Build a Monitoring Script
+Create a script that summarizes the results of the most recent run without needing the web UI.
+
+cat > ~/monitor_dags.sh << 'EOF'
+#!/bin/bash
+set -u
+
+DAG_ID=${1:-data_processing_pipeline}
+DATA_DIR=~/airflow/data
+
+echo "DAG Execution Monitoring Report"
+echo "================================"
+echo "DAG: $DAG_ID"
+echo "Timestamp: $(date)"
+echo ""
+
+echo "Registered tasks:"
+airflow tasks list "$DAG_ID" 2>/dev/null
+echo ""
+
+echo "Output artifacts in $DATA_DIR:"
+if [ -d "$DATA_DIR" ]; then
+    ls -la "$DATA_DIR"
+else
+    echo "Data directory not found: $DATA_DIR"
+fi
+echo ""
+
+echo "Validation summary:"
+if [ -f "$DATA_DIR/validation_results.txt" ]; then
+    cat "$DATA_DIR/validation_results.txt"
+else
+    echo "No validation results found. Run the DAG first."
+fi
+echo ""
+
+echo "Final report:"
+if [ -f "$DATA_DIR/final_report.txt" ]; then
+    cat "$DATA_DIR/final_report.txt"
+else
+    echo "No final report found. Run the DAG first."
+fi
+EOF
+
+chmod +x ~/monitor_dags.sh
+~/monitor_dags.sh data_processing_pipeline
+Deliverable: Running ~/monitor_dags.sh data_processing_pipeline prints the list of registered tasks, the contents of the data directory, and the validation and final report contents from Subtask 3.2, giving a single-command health check of the pipeline.
+
+Task 4: Debug Common DAG Issues
+Subtask 4.1: Introduce and Detect a Syntax Error
+Debugging DAGs usually starts with catching import and syntax errors before Airflow tries to schedule tasks. Simulate this by copying the DAG and breaking it.
+
+cp ~/airflow/dags/data_processing_dag.py ~/broken_dag.py
+sed -i 's/def generate_sample_data/def generate_sample_data(/' ~/broken_dag.py
+
+python3 -m py_compile ~/broken_dag.py
+echo "Exit code: $?"
+Deliverable: The py_compile command fails with a SyntaxError traceback pointing at the modified line, and the exit code printed is non-zero (typically 1). This confirms syntax errors can be caught locally before ever placing a file in the dags/ folder. Clean up afterward:
+
+rm ~/broken_dag.py
+Subtask 4.2: Check for Missing Python Dependencies
+A common DAG failure is a missing import inside the Airflow virtual environment. Verify the dependencies this lab's DAG relies on.
+
+source ~/airflow_env/bin/activate
+
+for package in pandas; do
+    python3 -c "import $package; print('OK:', '$package', $package.__version__)" 2>/dev/null \
+        || echo "MISSING: $package"
+done
+Deliverable: The output prints OK: pandas <version>. If it instead prints MISSING: pandas, that confirms the dependency gap; the fix is pip install pandas inside the activated virtual environment.
+
+Subtask 4.3: Build a Combined Debugging Script
+Consolidate the checks above into one reusable diagnostic tool.
+
+cat > ~/debug_dags.sh << 'EOF'
+#!/bin/bash
+set -u
+
+DAGS_DIR=~/airflow/dags
+DAG_ID=${1:-data_processing_pipeline}
+
+echo "DAG Debugging Utility"
+echo "======================"
+echo ""
+
+check_dag_syntax() {
+    local dag_file=$1
+    echo "Checking syntax: $dag_file"
+    python3 -m py_compile "$dag_file"
+    if [ $? -eq 0 ]; then
+        echo "  Result: OK"
+    else
+        echo "  Result: SYNTAX ERROR"
+    fi
+}
+
+check_dependencies() {
+    echo "Checking Python dependencies:"
+    for package in pandas; do
+        python3 -c "import $package" 2>/dev/null \
+            && echo "  OK: $package" \
+            || echo "  MISSING: $package"
+    done
+}
+
+check_permissions() {
+    echo "Checking directory permissions:"
+    for dir in "$DAGS_DIR" ~/airflow/data ~/airflow/logs; do
+        if [ -d "$dir" ]; then
+            echo "  OK: $dir exists ($(stat -c '%A' "$dir"))"
+        else
+            echo "  MISSING: $dir"
+        fi
+    done
+}
+
+check_airflow_config() {
+    echo "Airflow configuration:"
+    echo "  AIRFLOW_HOME: ${AIRFLOW_HOME:-not set}"
+    echo "  dags_folder: $(airflow config get-value core dags_folder 2>/dev/null || echo 'unavailable')"
+    echo "  executor: $(airflow config get-value core executor 2>/dev/null || echo 'unavailable')"
+}
+
+test_dag_run() {
+    local dag_id=$1
+    echo "Test-running DAG: $dag_id (logical date 2024-01-01)"
+    airflow dags test "$dag_id" 2024-01-01 > /tmp/dag_test_output.log 2>&1
+    local status=$?
+    if [ $status -eq 0 ]; then
+        echo "  Result: DAG completed without a fatal error (exit code 0)"
+    else
+        echo "  Result: DAG run reported errors (exit code $status)"
+        echo "  Last 10 log lines:"
+        tail -10 /tmp/dag_test_output.log
+    fi
+}
+
+echo "Step 1: Dependency check"
+check_dependencies
+echo ""
+
+echo "Step 2: Permission check"
+check_permissions
+echo ""
+
+echo "Step 3: Airflow configuration check"
+check_airflow_config
+echo ""
+
+echo "Step 4: Syntax check for all DAG files"
+for dag_file in "$DAGS_DIR"/*.py; do
+    [ -f "$dag_file" ] && check_dag_syntax "$dag_file"
+done
+echo ""
+
+echo "Step 5: Functional test run"
+test_dag_run "$DAG_ID"
+echo ""
+
+echo "Debugging complete."
+EOF
+
+chmod +x ~/debug_dags.sh
+~/debug_dags.sh data_processing_pipeline
+Deliverable: Running ~/debug_dags.sh data_processing_pipeline prints five clearly labeled sections (dependency check, permission check, configuration check, syntax check, functional test run) and ends with Debugging complete.. Every dependency and directory check should report OK, the syntax check should report Result: OK for data_processing_dag.py, and the functional test should report DAG completed without a fatal error (exit code 0).
+
+Expected Outcomes
+A working Apache Airflow installation with a registered DAG (data_processing_pipeline) that executes a validated sequence of tasks, including three tasks that run in parallel after validation succeeds
+Generated data artifacts (raw_data.csv, validation_results.txt, demographics.csv, salary_analysis.csv, system_health.txt, final_report.txt) in ~/airflow/data/ produced by a successful airflow dags test run
+Two reusable shell scripts, monitor_dags.sh and debug_dags.sh, that can independently verify DAG health and diagnose common failure modes without the Airflow web UI
+Troubleshooting
+Symptom: airflow dags list does not show data_processing_pipeline. Diagnostic hint: Run python3 -m py_compile ~/airflow/dags/data_processing_dag.py to check for a silent import or syntax error, and confirm AIRFLOW_HOME is exported to ~/airflow in the current shell session.
+Symptom: airflow dags test fails on process_demographics or process_salary_analysis with a FileNotFoundError. Diagnostic hint: Check whether validate_data actually completed and wrote raw_data.csv to ~/airflow/data/; a validation failure upstream (for example, raised nulls or duplicates) will prevent downstream tasks from having input data.
+Conclusion
+In this lab, you built and ran a complete Apache Airflow DAG that models a realistic data pipeline with sequential validation followed by parallel processing branches that rejoin into a single reporting task. You practiced verifying DAG structure with airflow tasks list --tree, executing a full run locally with airflow dags test, and writing reusable monitoring and debugging scripts to check dependencies, permissions, configuration, and DAG syntax without relying on the web interface. These skills transfer directly to diagnosing real-world orchestration failures, where the majority of issues trace back to import errors, missing dependencies, or broken upstream task assumptions. As a next step, extend the DAG with a BranchPythonOperator to route tasks conditionally, or configure the Airflow scheduler and webserver as long-running services to observe DAG runs through the graphical UI.

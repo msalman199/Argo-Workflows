@@ -1,0 +1,4 @@
+total_records: 500
+null_values: 0
+duplicate_records: 0
+age_range_valid: True
