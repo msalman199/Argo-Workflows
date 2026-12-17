@@ -1,0 +1,39 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: app-test-
+  namespace: argo
+spec:
+  entrypoint: test-app
+  serviceAccountName: workflow-executor
+  templates:
+  - name: test-app
+    steps:
+    - - name: wait-for-deployment
+        template: wait-deployment
+    - - name: run-tests
+        template: test-endpoint
+  
+  - name: wait-deployment
+    script:
+      image: bitnami/kubectl:latest
+      command: [bash]
+      source: |
+        echo "Waiting for deployment to be ready..."
+        kubectl wait --for=condition=available --timeout=300s deployment/sample-app -n default
+        echo "Deployment is ready!"
+  
+  - name: test-endpoint
+    script:
+      image: curlimages/curl:latest
+      command: [sh]
+      source: |
+        echo "Testing application endpoint..."
+        # Test the service endpoint
+        curl -f http://sample-app-service.default.svc.cluster.local:80
+        if [ $? -eq 0 ]; then
+          echo "Application test passed!"
+        else
+          echo "Application test failed!"
+          exit 1
+        fi
