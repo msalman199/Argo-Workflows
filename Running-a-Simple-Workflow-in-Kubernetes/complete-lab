@@ -1,0 +1,480 @@
+Lab Material
+Lab 3: Running a Simple Workflow in Kubernetes
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Kubernetes on a single Linux machine using Minikube
+Deploy and configure Argo Workflows in your Kubernetes cluster
+Create and execute a simple Kubernetes-native workflow using Argo Workflows
+Monitor workflow execution status and progress
+Access and analyze workflow logs and results
+Understand the basic concepts of workflow orchestration in Kubernetes
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML file structure and syntax
+Basic knowledge of containerization concepts
+Understanding of Kubernetes fundamentals (pods, services, deployments)
+Comfort with text editors like nano or vim
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Task 1: Setting Up the Kubernetes Environment
+Subtask 1.1: Install Docker
+First, we need to install Docker as it's required for Kubernetes to run containers.
+
+# Update the package index
+sudo apt update
+
+# Install required packages
+sudo apt install -y apt-transport-https ca-certificates curl software-properties-common
+
+# Add Docker's official GPG key
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+# Add Docker repository
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Update package index again
+sudo apt update
+
+# Install Docker
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+Log out and log back in for the group changes to take effect, or run:
+
+newgrp docker
+Verify Docker installation:
+
+docker --version
+docker run hello-world
+Subtask 1.2: Install kubectl
+Install the Kubernetes command-line tool:
+
+# Download kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+
+# Make kubectl executable
+chmod +x kubectl
+
+# Move kubectl to PATH
+sudo mv kubectl /usr/local/bin/
+
+# Verify installation
+kubectl version --client
+Subtask 1.3: Install and Start Minikube
+Install Minikube to run Kubernetes locally:
+
+# Download Minikube
+curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+
+# Install Minikube
+sudo install minikube-linux-amd64 /usr/local/bin/minikube
+
+# Start Minikube cluster
+minikube start --driver=docker
+
+# Verify cluster is running
+kubectl cluster-info
+kubectl get nodes
+Task 2: Installing and Configuring Argo Workflows
+Subtask 2.1: Install Argo Workflows
+Create the Argo namespace and install Argo Workflows:
+
+# Create argo namespace
+kubectl create namespace argo
+
+# Install Argo Workflows
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/install.yaml
+Wait for all Argo components to be ready:
+
+# Check if all pods are running
+kubectl get pods -n argo
+
+# Wait for all pods to be ready (this may take a few minutes)
+kubectl wait --for=condition=Ready pods --all -n argo --timeout=300s
+Subtask 2.2: Install Argo CLI
+Download and install the Argo CLI tool:
+
+# Download Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/argo-linux-amd64.gz
+
+# Extract the binary
+gunzip argo-linux-amd64.gz
+
+# Make it executable and move to PATH
+chmod +x argo-linux-amd64
+sudo mv argo-linux-amd64 /usr/local/bin/argo
+
+# Verify installation
+argo version
+Subtask 2.3: Configure Service Account
+Create a service account with proper permissions:
+
+# Create service account
+kubectl create serviceaccount argo-workflow -n argo
+
+# Create role binding
+kubectl create rolebinding argo-workflow-binding --clusterrole=argo-aggregate-to-admin --serviceaccount=argo:argo-workflow -n argo
+Task 3: Deploy a Simple Workflow
+Subtask 3.1: Create a Simple Workflow Definition
+Create a directory for our workflow files:
+
+mkdir ~/argo-workflows
+cd ~/argo-workflows
+Create a simple workflow YAML file:
+
+cat > hello-world-workflow.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: hello-world-
+  namespace: argo
+spec:
+  serviceAccountName: argo-workflow
+  entrypoint: hello-world
+  templates:
+  - name: hello-world
+    steps:
+    - - name: step1
+        template: print-message
+        arguments:
+          parameters:
+          - name: message
+            value: "Hello World from Argo!"
+    - - name: step2
+        template: print-date
+  - name: print-message
+    inputs:
+      parameters:
+      - name: message
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo '{{inputs.parameters.message}}'"]
+  - name: print-date
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["date && echo 'Workflow completed successfully!'"]
+EOF
+Subtask 3.2: Submit the Workflow
+Submit the workflow to Kubernetes:
+
+# Submit the workflow
+argo submit hello-world-workflow.yaml -n argo
+
+# List all workflows
+argo list -n argo
+Subtask 3.3: Create a More Complex Workflow
+Create a workflow that demonstrates parallel execution:
+
+cat > parallel-workflow.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: parallel-steps-
+  namespace: argo
+spec:
+  serviceAccountName: argo-workflow
+  entrypoint: parallel-example
+  templates:
+  - name: parallel-example
+    steps:
+    - - name: step1
+        template: print-message
+        arguments:
+          parameters:
+          - name: message
+            value: "Starting parallel execution"
+    - - name: parallel-step-a
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task A"
+          - name: duration
+            value: "10"
+      - name: parallel-step-b
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task B"
+          - name: duration
+            value: "15"
+      - name: parallel-step-c
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task C"
+          - name: duration
+            value: "8"
+    - - name: final-step
+        template: print-message
+        arguments:
+          parameters:
+          - name: message
+            value: "All parallel tasks completed!"
+  - name: print-message
+    inputs:
+      parameters:
+      - name: message
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo '{{inputs.parameters.message}}'"]
+  - name: long-running-task
+    inputs:
+      parameters:
+      - name: task-name
+      - name: duration
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Starting {{inputs.parameters.task-name}}' && sleep {{inputs.parameters.duration}} && echo '{{inputs.parameters.task-name}} completed after {{inputs.parameters.duration}} seconds'"]
+EOF
+Submit the parallel workflow:
+
+argo submit parallel-workflow.yaml -n argo
+Task 4: Monitor Workflow Execution
+Subtask 4.1: Check Workflow Status
+Monitor your workflows using various commands:
+
+# List all workflows
+argo list -n argo
+
+# Get detailed information about a specific workflow (replace WORKFLOW_NAME with actual name)
+argo get WORKFLOW_NAME -n argo
+
+# Watch workflow progress in real-time
+argo watch WORKFLOW_NAME -n argo
+Subtask 4.2: Access Argo UI
+Set up port forwarding to access the Argo UI:
+
+# Start port forwarding in background
+kubectl -n argo port-forward deployment/argo-server 2746:2746 &
+
+# Note the process ID for later cleanup
+echo "Port forwarding started. Access UI at http://localhost:2746"
+You can now access the Argo Workflows UI by opening a web browser and navigating to http://localhost:2746.
+
+Subtask 4.3: Monitor Using kubectl
+You can also monitor workflows using standard Kubernetes commands:
+
+# View workflow pods
+kubectl get pods -n argo -l workflows.argoproj.io/workflow
+
+# Watch pods in real-time
+kubectl get pods -n argo -w
+Task 5: Review Logs and Results
+Subtask 5.1: View Workflow Logs
+Access logs from completed workflows:
+
+# Get logs from a specific workflow
+argo logs WORKFLOW_NAME -n argo
+
+# Get logs from a specific step
+argo logs WORKFLOW_NAME -n argo -c CONTAINER_NAME
+
+# Follow logs in real-time for running workflows
+argo logs WORKFLOW_NAME -n argo -f
+Subtask 5.2: Examine Workflow Details
+Get detailed information about workflow execution:
+
+# Get workflow details in YAML format
+argo get WORKFLOW_NAME -n argo -o yaml
+
+# Get workflow status and timing information
+argo get WORKFLOW_NAME -n argo -o wide
+Subtask 5.3: View Pod Logs Directly
+You can also view logs using kubectl:
+
+# List workflow pods
+kubectl get pods -n argo -l workflows.argoproj.io/workflow
+
+# View logs from a specific pod
+kubectl logs POD_NAME -n argo
+
+# View logs from all containers in a pod
+kubectl logs POD_NAME -n argo --all-containers=true
+Task 6: Create and Run a Data Processing Workflow
+Subtask 6.1: Create a Data Processing Workflow
+Create a more practical workflow that simulates data processing:
+
+cat > data-processing-workflow.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: data-processing-
+  namespace: argo
+spec:
+  serviceAccountName: argo-workflow
+  entrypoint: data-pipeline
+  templates:
+  - name: data-pipeline
+    steps:
+    - - name: generate-data
+        template: data-generator
+    - - name: process-data
+        template: data-processor
+        arguments:
+          artifacts:
+          - name: input-data
+            from: "{{steps.generate-data.outputs.artifacts.generated-data}}"
+    - - name: analyze-results
+        template: data-analyzer
+        arguments:
+          artifacts:
+          - name: processed-data
+            from: "{{steps.process-data.outputs.artifacts.processed-data}}"
+  
+  - name: data-generator
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Generating sample data..."
+          mkdir -p /tmp/data
+          for i in $(seq 1 100); do
+            echo "Record $i: $(date +%s), Value: $((RANDOM % 1000))" >> /tmp/data/sample.csv
+          done
+          echo "Generated 100 records"
+          ls -la /tmp/data/
+    outputs:
+      artifacts:
+      - name: generated-data
+        path: /tmp/data
+  
+  - name: data-processor
+    inputs:
+      artifacts:
+      - name: input-data
+        path: /tmp/input
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Processing data..."
+          mkdir -p /tmp/output
+          # Simulate data processing
+          wc -l /tmp/input/sample.csv > /tmp/output/line_count.txt
+          grep "Value: [5-9][0-9][0-9]" /tmp/input/sample.csv > /tmp/output/high_values.csv || true
+          echo "Processing completed"
+          ls -la /tmp/output/
+    outputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/output
+  
+  - name: data-analyzer
+    inputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/results
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Analyzing results..."
+          echo "Total lines processed:"
+          cat /tmp/results/line_count.txt
+          echo "High value records found:"
+          wc -l /tmp/results/high_values.csv || echo "0 high_values.csv"
+          echo "Analysis completed"
+EOF
+Subtask 6.2: Submit and Monitor the Data Processing Workflow
+# Submit the data processing workflow
+argo submit data-processing-workflow.yaml -n argo
+
+# Monitor the workflow
+argo list -n argo
+
+# Watch the latest workflow
+LATEST_WORKFLOW=$(argo list -n argo -o name | head -1)
+argo watch $LATEST_WORKFLOW -n argo
+Task 7: Cleanup and Troubleshooting
+Subtask 7.1: Clean Up Workflows
+Remove completed workflows:
+
+# Delete a specific workflow
+argo delete WORKFLOW_NAME -n argo
+
+# Delete all completed workflows
+argo delete --completed -n argo
+
+# Delete all workflows (use with caution)
+argo delete --all -n argo
+Subtask 7.2: Common Troubleshooting
+If you encounter issues, try these troubleshooting steps:
+
+# Check Argo server status
+kubectl get pods -n argo
+
+# Restart Argo server if needed
+kubectl rollout restart deployment/argo-server -n argo
+
+# Check workflow controller logs
+kubectl logs -n argo deployment/workflow-controller
+
+# Check for resource constraints
+kubectl describe nodes
+kubectl top nodes
+kubectl top pods -n argo
+Subtask 7.3: Stop Port Forwarding
+Stop the port forwarding process:
+
+# Find the port forwarding process
+ps aux | grep "port-forward"
+
+# Kill the process (replace PID with actual process ID)
+kill PID
+
+# Or kill all kubectl port-forward processes
+pkill -f "kubectl.*port-forward"
+Key Concepts Learned
+Throughout this lab, you have worked with several important concepts:
+
+Workflow Orchestration: Using Argo Workflows to define and execute complex multi-step processes
+Kubernetes Native Workflows: Running workflows as Kubernetes resources with proper RBAC
+Parallel Execution: Implementing workflows with parallel steps for improved efficiency
+Artifact Management: Passing data between workflow steps using artifacts
+Monitoring and Logging: Using both Argo CLI and Kubernetes tools to monitor workflow execution
+Service Accounts: Configuring proper permissions for workflow execution
+Troubleshooting Tips
+Common Issues and Solutions:
+
+Pods stuck in Pending state: Check if Minikube has enough resources
+
+minikube status
+kubectl describe pod POD_NAME -n argo
+Permission denied errors: Ensure service account has proper permissions
+
+kubectl get rolebinding -n argo
+Workflow fails to start: Check Argo controller logs
+
+kubectl logs -n argo deployment/workflow-controller
+Cannot access Argo UI: Verify port forwarding is active
+
+netstat -tlnp | grep 2746
+Conclusion
+In this lab, you have successfully:
+
+Set up a complete Kubernetes environment with Minikube on a single Linux machine
+Installed and configured Argo Workflows for workflow orchestration
+Created and executed multiple types of workflows, including simple sequential and parallel workflows
+Monitored workflow execution using both command-line tools and the web UI
+Analyzed workflow logs and results to understand execution flow
+Built a practical data processing pipeline demonstrating real-world workflow usage
+This hands-on experience with Argo Workflows provides you with the foundation to implement more complex workflow orchestration in Kubernetes environments. Workflow orchestration is crucial for automating complex processes, managing dependencies between tasks, and ensuring reliable execution of multi-step operations in modern cloud-native applications.

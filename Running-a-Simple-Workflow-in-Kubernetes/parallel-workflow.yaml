@@ -1,0 +1,64 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: parallel-steps-
+  namespace: argo
+spec:
+  serviceAccountName: argo-workflow
+  entrypoint: parallel-example
+  templates:
+  - name: parallel-example
+    steps:
+    - - name: step1
+        template: print-message
+        arguments:
+          parameters:
+          - name: message
+            value: "Starting parallel execution"
+    - - name: parallel-step-a
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task A"
+          - name: duration
+            value: "10"
+      - name: parallel-step-b
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task B"
+          - name: duration
+            value: "15"
+      - name: parallel-step-c
+        template: long-running-task
+        arguments:
+          parameters:
+          - name: task-name
+            value: "Task C"
+          - name: duration
+            value: "8"
+    - - name: final-step
+        template: print-message
+        arguments:
+          parameters:
+          - name: message
+            value: "All parallel tasks completed!"
+  - name: print-message
+    inputs:
+      parameters:
+      - name: message
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo '{{inputs.parameters.message}}'"]
+  - name: long-running-task
+    inputs:
+      parameters:
+      - name: task-name
+      - name: duration
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Starting {{inputs.parameters.task-name}}' && sleep {{inputs.parameters.duration}} && echo '{{inputs.parameters.task-name}} completed after {{inputs.parameters.duration}} seconds'"]
