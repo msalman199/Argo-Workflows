@@ -1,0 +1,20 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-minio-bucket
+  namespace: argo
+spec:
+  template:
+    spec:
+      containers:
+      - name: mc
+        image: minio/mc:latest
+        command:
+        - /bin/sh
+        - -c
+        - |
+          mc alias set localminio http://minio.argo.svc.cluster.local:9000 minioadmin minioadmin123
+          mc mb localminio/argo-artifacts --ignore-existing
+          echo "Bucket ready"
+      restartPolicy: Never
+  backoffLimit: 3

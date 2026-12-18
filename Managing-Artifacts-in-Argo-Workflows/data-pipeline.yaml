@@ -1,0 +1,117 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: data-pipeline-
+  namespace: argo
+spec:
+  entrypoint: data-processing-pipeline
+  templates:
+  - name: data-processing-pipeline
+    steps:
+    - - name: generate-data
+        template: data-generator
+    - - name: validate-data
+        template: data-validator
+        arguments:
+          artifacts:
+          - name: raw-data
+            from: "{{steps.generate-data.outputs.artifacts.dataset}}"
+    - - name: summarize-data
+        template: report-generator
+        arguments:
+          artifacts:
+          - name: validated-data
+            from: "{{steps.validate-data.outputs.artifacts.validated-dataset}}"
+
+  - name: data-generator
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json, random
+
+          data = {"records": []}
+          for i in range(20):
+              data["records"].append({
+                  "id": i + 1,
+                  "age": random.randint(18, 80),
+                  "score": round(random.uniform(0, 100), 2)
+              })
+
+          with open("/tmp/raw_dataset.json", "w") as f:
+              json.dump(data, f, indent=2)
+
+          print(f"Generated {len(data['records'])} records")
+    outputs:
+      artifacts:
+      - name: dataset
+        path: /tmp/raw_dataset.json
+
+  - name: data-validator
+    inputs:
+      artifacts:
+      - name: raw-data
+        path: /tmp/raw_dataset.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          with open("/tmp/raw_dataset.json") as f:
+              data = json.load(f)
+
+          valid = [r for r in data["records"] if 0 <= r["age"] <= 120 and 0 <= r["score"] <= 100]
+
+          result = {
+              "total_records": len(data["records"]),
+              "valid_records": len(valid),
+              "records": valid
+          }
+
+          with open("/tmp/validated_dataset.json", "w") as f:
+              json.dump(result, f, indent=2)
+
+          print(f"Validated {len(valid)} of {len(data['records'])} records")
+    outputs:
+      artifacts:
+      - name: validated-dataset
+        path: /tmp/validated_dataset.json
+
+  - name: report-generator
+    inputs:
+      artifacts:
+      - name: validated-data
+        path: /tmp/validated_dataset.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          with open("/tmp/validated_dataset.json") as f:
+              data = json.load(f)
+
+          records = data["records"]
+          avg_age = round(sum(r["age"] for r in records) / len(records), 2)
+          avg_score = round(sum(r["score"] for r in records) / len(records), 2)
+
+          report = (
+              f"DATA PIPELINE REPORT\n"
+              f"=====================\n"
+              f"Valid records: {data['valid_records']} / {data['total_records']}\n"
+              f"Average age: {avg_age}\n"
+              f"Average score: {avg_score}\n"
+          )
+
+          with open("/tmp/report.txt", "w") as f:
+              f.write(report)
+
+          print(report)
+    outputs:
+      artifacts:
+      - name: final-report
+        path: /tmp/report.txt

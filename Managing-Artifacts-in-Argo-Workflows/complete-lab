@@ -1,0 +1,585 @@
+Lab 9: Managing Artifacts in Argo Workflows
+Objectives
+By the end of this lab, you will be able to:
+
+Set up artifact storage using MinIO as an S3-compatible storage backend for Argo Workflows
+Define artifact inputs and outputs in workflow specifications
+Build a multi-step workflow that shares data between tasks using artifact storage
+Run a fan-out/fan-in parallel processing workflow that aggregates artifacts from multiple branches
+Troubleshoot common artifact management issues (upload failures, connectivity, permissions, retrieval)
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML syntax and structure
+Basic command-line experience with Linux
+Previous exposure to Argo Workflows basics (recommended but not required)
+This lab uses a single Linux machine with a local Kubernetes cluster created via kind. Install the following tools before starting:
+
+# Docker
+sudo apt update
+sudo apt install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER
+newgrp docker
+
+# kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+
+# kind
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/download/v3.5.5/argo-linux-amd64.gz
+gunzip argo-linux-amd64.gz
+chmod +x argo-linux-amd64
+sudo mv ./argo-linux-amd64 /usr/local/bin/argo
+
+# Verify installs
+docker --version
+kubectl version --client
+kind --version
+argo version
+Task 1: Set Up Artifact Storage with MinIO
+Step 1.1: Create a Kubernetes Cluster and Install Argo Workflows
+# Create a kind cluster
+cat <<EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+EOF
+
+kind create cluster --config=kind-config.yaml --name=argo-lab
+
+kubectl cluster-info --context kind-argo-lab
+kubectl get nodes
+
+# Create the argo namespace and install Argo Workflows
+kubectl create namespace argo
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.5/install.yaml
+
+# Wait for the workflow controller and server to come up
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/argo-server -n argo
+
+kubectl get pods -n argo
+Deliverable: kubectl get pods -n argo shows argo-server and workflow-controller pods in Running state with 1/1 READY.
+
+Step 1.2: Deploy MinIO as the Artifact Repository
+cat <<EOF > minio-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: argo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+      - name: minio
+        image: minio/minio:latest
+        args: ["server", "/data", "--console-address", ":9001"]
+        env:
+        - name: MINIO_ROOT_USER
+          value: "minioadmin"
+        - name: MINIO_ROOT_PASSWORD
+          value: "minioadmin123"
+        ports:
+        - containerPort: 9000
+        - containerPort: 9001
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: argo
+spec:
+  selector:
+    app: minio
+  ports:
+  - name: api
+    port: 9000
+    targetPort: 9000
+  - name: console
+    port: 9001
+    targetPort: 9001
+  type: ClusterIP
+EOF
+
+kubectl apply -f minio-deployment.yaml
+kubectl wait --for=condition=available --timeout=300s deployment/minio -n argo
+kubectl get pods -n argo -l app=minio
+Deliverable: the minio pod is Running and 1/1 READY.
+
+Step 1.3: Create the Artifact Bucket
+cat <<EOF > create-bucket-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-minio-bucket
+  namespace: argo
+spec:
+  template:
+    spec:
+      containers:
+      - name: mc
+        image: minio/mc:latest
+        command:
+        - /bin/sh
+        - -c
+        - |
+          mc alias set localminio http://minio.argo.svc.cluster.local:9000 minioadmin minioadmin123
+          mc mb localminio/argo-artifacts --ignore-existing
+          echo "Bucket ready"
+      restartPolicy: Never
+  backoffLimit: 3
+EOF
+
+kubectl apply -f create-bucket-job.yaml
+kubectl wait --for=condition=complete --timeout=120s job/create-minio-bucket -n argo
+kubectl logs job/create-minio-bucket -n argo
+Deliverable: the job log ends with Bucket ready.
+
+Step 1.4: Configure Argo to Use MinIO as the Default Artifact Repository
+kubectl create secret generic minio-credentials -n argo \
+  --from-literal=accesskey=minioadmin \
+  --from-literal=secretkey=minioadmin123
+
+kubectl patch configmap workflow-controller-configmap -n argo --type merge -p '
+{
+  "data": {
+    "config": "artifactRepository:\n  archiveLogs: true\n  s3:\n    bucket: argo-artifacts\n    endpoint: minio.argo.svc.cluster.local:9000\n    insecure: true\n    accessKeySecret:\n      name: minio-credentials\n      key: accesskey\n    secretKeySecret:\n      name: minio-credentials\n      key: secretkey\n"
+  }
+}
+'
+
+kubectl rollout restart deployment/workflow-controller -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+Deliverable: running kubectl get configmap workflow-controller-configmap -n argo -o yaml shows the artifactRepository block with bucket: argo-artifacts and endpoint: minio.argo.svc.cluster.local:9000.
+
+Task 2: Define Artifact Inputs and Outputs
+Step 2.1: Run a Single-Step Artifact Producer
+cat <<EOF > artifact-producer.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-producer-
+  namespace: argo
+spec:
+  entrypoint: produce-artifact
+  templates:
+  - name: produce-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Hello from producer task!" > /tmp/message.txt
+          echo "Generated at: $(date)" >> /tmp/message.txt
+          cat /tmp/message.txt
+    outputs:
+      artifacts:
+      - name: message-file
+        path: /tmp/message.txt
+EOF
+
+argo submit --wait -n argo artifact-producer.yaml
+argo list -n argo
+Deliverable: argo submit --wait finishes with Status: Succeeded. Confirm the artifact landed in MinIO:
+
+kubectl run mc-check --rm -it --restart=Never -n argo --image=minio/mc:latest -- \
+  /bin/sh -c "mc alias set localminio http://minio.argo.svc.cluster.local:9000 minioadmin minioadmin123 && mc ls --recursive localminio/argo-artifacts"
+You should see at least one object under a path resembling artifact-producer-xxxxx/message-file.tgz.
+
+Step 2.2: Chain Producer and Consumer Steps in One Workflow
+Rather than manually wiring artifact keys between separately submitted workflows (error-prone), define both steps in a single workflow and let Argo pass the artifact reference automatically via {{steps.<name>.outputs.artifacts.<artifact-name>}}.
+
+cat <<EOF > producer-consumer.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: producer-consumer-
+  namespace: argo
+spec:
+  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - name: produce
+        template: produce-artifact
+    - - name: consume
+        template: consume-artifact
+        arguments:
+          artifacts:
+          - name: input-message
+            from: "{{steps.produce.outputs.artifacts.message-file}}"
+
+  - name: produce-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Hello from producer task!" > /tmp/message.txt
+          echo "Generated at: $(date)" >> /tmp/message.txt
+    outputs:
+      artifacts:
+      - name: message-file
+        path: /tmp/message.txt
+
+  - name: consume-artifact
+    inputs:
+      artifacts:
+      - name: input-message
+        path: /tmp/input-message.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Received artifact content:"
+          cat /tmp/input-message.txt
+          echo "Processing complete!"
+EOF
+
+argo submit --wait -n argo producer-consumer.yaml
+Deliverable: the workflow succeeds, and argo logs @latest -n argo shows the consume step printing the exact text written by the produce step, proving the artifact was passed between pods.
+
+Task 3: Share Data Between Tasks and Process in Parallel
+Step 3.1: Build a Sequential Data Processing Pipeline
+This pipeline generates a JSON dataset, validates it, and produces a summary report, with each step consuming the previous step's artifact.
+
+cat <<EOF > data-pipeline.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: data-pipeline-
+  namespace: argo
+spec:
+  entrypoint: data-processing-pipeline
+  templates:
+  - name: data-processing-pipeline
+    steps:
+    - - name: generate-data
+        template: data-generator
+    - - name: validate-data
+        template: data-validator
+        arguments:
+          artifacts:
+          - name: raw-data
+            from: "{{steps.generate-data.outputs.artifacts.dataset}}"
+    - - name: summarize-data
+        template: report-generator
+        arguments:
+          artifacts:
+          - name: validated-data
+            from: "{{steps.validate-data.outputs.artifacts.validated-dataset}}"
+
+  - name: data-generator
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json, random
+
+          data = {"records": []}
+          for i in range(20):
+              data["records"].append({
+                  "id": i + 1,
+                  "age": random.randint(18, 80),
+                  "score": round(random.uniform(0, 100), 2)
+              })
+
+          with open("/tmp/raw_dataset.json", "w") as f:
+              json.dump(data, f, indent=2)
+
+          print(f"Generated {len(data['records'])} records")
+    outputs:
+      artifacts:
+      - name: dataset
+        path: /tmp/raw_dataset.json
+
+  - name: data-validator
+    inputs:
+      artifacts:
+      - name: raw-data
+        path: /tmp/raw_dataset.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          with open("/tmp/raw_dataset.json") as f:
+              data = json.load(f)
+
+          valid = [r for r in data["records"] if 0 <= r["age"] <= 120 and 0 <= r["score"] <= 100]
+
+          result = {
+              "total_records": len(data["records"]),
+              "valid_records": len(valid),
+              "records": valid
+          }
+
+          with open("/tmp/validated_dataset.json", "w") as f:
+              json.dump(result, f, indent=2)
+
+          print(f"Validated {len(valid)} of {len(data['records'])} records")
+    outputs:
+      artifacts:
+      - name: validated-dataset
+        path: /tmp/validated_dataset.json
+
+  - name: report-generator
+    inputs:
+      artifacts:
+      - name: validated-data
+        path: /tmp/validated_dataset.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          with open("/tmp/validated_dataset.json") as f:
+              data = json.load(f)
+
+          records = data["records"]
+          avg_age = round(sum(r["age"] for r in records) / len(records), 2)
+          avg_score = round(sum(r["score"] for r in records) / len(records), 2)
+
+          report = (
+              f"DATA PIPELINE REPORT\n"
+              f"=====================\n"
+              f"Valid records: {data['valid_records']} / {data['total_records']}\n"
+              f"Average age: {avg_age}\n"
+              f"Average score: {avg_score}\n"
+          )
+
+          with open("/tmp/report.txt", "w") as f:
+              f.write(report)
+
+          print(report)
+    outputs:
+      artifacts:
+      - name: final-report
+        path: /tmp/report.txt
+EOF
+
+argo submit --wait -n argo data-pipeline.yaml
+Deliverable: the workflow succeeds, and argo logs @latest -n argo shows the report-generator step printing a report with the valid record count, average age, and average score.
+
+Step 3.2: Build a Parallel Processing Workflow with Artifact Aggregation
+This workflow splits work into three independent branches that run in parallel, each producing its own artifact, and then a final step aggregates all three artifacts into one summary.
+
+cat <<EOF > parallel-processing.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: parallel-processing-
+  namespace: argo
+spec:
+  entrypoint: parallel-processing-pipeline
+  templates:
+  - name: parallel-processing-pipeline
+    steps:
+    - - name: process-chunk-1
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "1"
+      - name: process-chunk-2
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "2"
+      - name: process-chunk-3
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "3"
+    - - name: aggregate-results
+        template: aggregator
+        arguments:
+          artifacts:
+          - name: chunk-1-result
+            from: "{{steps.process-chunk-1.outputs.artifacts.chunk-result}}"
+          - name: chunk-2-result
+            from: "{{steps.process-chunk-2.outputs.artifacts.chunk-result}}"
+          - name: chunk-3-result
+            from: "{{steps.process-chunk-3.outputs.artifacts.chunk-result}}"
+
+  - name: chunk-processor
+    inputs:
+      parameters:
+      - name: chunk-id
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json, random
+
+          chunk_id = "{{inputs.parameters.chunk-id}}"
+          records = [{"id": i, "value": round(random.uniform(0, 100), 2)} for i in range(10)]
+          total = round(sum(r["value"] for r in records), 2)
+
+          result = {
+              "chunk_id": chunk_id,
+              "record_count": len(records),
+              "total": total
+          }
+
+          with open("/tmp/chunk_result.json", "w") as f:
+              json.dump(result, f, indent=2)
+
+          print(f"Chunk {chunk_id} processed: total={total}")
+    outputs:
+      artifacts:
+      - name: chunk-result
+        path: /tmp/chunk_result.json
+
+  - name: aggregator
+    inputs:
+      artifacts:
+      - name: chunk-1-result
+        path: /tmp/chunk_1.json
+      - name: chunk-2-result
+        path: /tmp/chunk_2.json
+      - name: chunk-3-result
+        path: /tmp/chunk_3.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          chunks = []
+          for path in ["/tmp/chunk_1.json", "/tmp/chunk_2.json", "/tmp/chunk_3.json"]:
+              with open(path) as f:
+                  chunks.append(json.load(f))
+
+          grand_total = round(sum(c["total"] for c in chunks), 2)
+          total_records = sum(c["record_count"] for c in chunks)
+
+          summary = (
+              f"PARALLEL PROCESSING SUMMARY\n"
+              f"============================\n"
+              f"Chunks processed: {len(chunks)}\n"
+              f"Total records: {total_records}\n"
+              f"Grand total: {grand_total}\n"
+          )
+
+          with open("/tmp/summary.txt", "w") as f:
+              f.write(summary)
+
+          print(summary)
+    outputs:
+      artifacts:
+      - name: summary-report
+        path: /tmp/summary.txt
+EOF
+
+argo submit --wait -n argo parallel-processing.yaml
+Deliverable: the workflow succeeds with all three process-chunk-* steps shown running in the same parallel step group (argo get @latest -n argo displays them at the same step level), and the aggregate-results step log shows a summary with "Chunks processed: 3" and a computed grand total.
+
+Task 4: Troubleshoot Common Artifact Management Issues
+Step 4.1: Diagnose Artifact Upload Failures
+Simulate and diagnose a workflow that fails to upload its output artifact because the declared path does not exist.
+
+cat <<EOF > broken-upload.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: broken-upload-
+  namespace: argo
+spec:
+  entrypoint: produce-broken
+  templates:
+  - name: produce-broken
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'this file is created elsewhere' > /tmp/actual-output.txt"]
+    outputs:
+      artifacts:
+      - name: missing-file
+        path: /tmp/wrong-path.txt
+EOF
+
+argo submit --wait -n argo broken-upload.yaml || true
+argo get @latest -n argo
+Deliverable: the workflow node shows Failed or Error, and argo logs @latest -n argo or the node message (visible via argo get @latest -n argo) reports that /tmp/wrong-path.txt does not exist. This confirms the standard symptom of an upload failure: the output path in the template does not match the file the container actually wrote.
+
+Fix it by correcting the path and resubmitting:
+
+sed -i 's#/tmp/wrong-path.txt#/tmp/actual-output.txt#' broken-upload.yaml
+argo submit --wait -n argo broken-upload.yaml
+argo get @latest -n argo
+Deliverable: the corrected workflow now completes with Status: Succeeded.
+
+Step 4.2: Diagnose MinIO Connectivity Issues
+# Confirm the service DNS name and port Argo is configured to use
+kubectl get configmap workflow-controller-configmap -n argo -o jsonpath='{.data.config}'
+
+# Confirm the MinIO service actually exposes that name and port
+kubectl get svc minio -n argo
+
+# Test connectivity from inside the cluster (matches what the workflow controller sees)
+kubectl run curl-test --rm -it --restart=Never -n argo --image=curlimages/curl:latest -- \
+  curl -sv http://minio.argo.svc.cluster.local:9000/minio/health/live
+Diagnostic hint: if the curl command times out or returns "could not resolve host," the endpoint value in the workflow-controller-configmap does not match the actual Service name/namespace. If it connects but the workflow still fails with S3 errors, check the next step for credential issues. After changing the configmap, always run kubectl rollout restart deployment/workflow-controller -n argo â�� the controller only reads this config at startup.
+
+Step 4.3: Diagnose Permission and Credential Errors
+# Inspect the secret Argo uses for S3 access
+kubectl get secret minio-credentials -n argo -o jsonpath='{.data.accesskey}' | base64 -d
+echo
+kubectl get secret minio-credentials -n argo -o jsonpath='{.data.secretkey}' | base64 -d
+echo
+
+# Compare against the credentials MinIO itself was started with
+kubectl get deployment minio -n argo -o jsonpath='{.spec.template.spec.containers[0].env}'
+Diagnostic hint: an AccessDenied or InvalidAccessKeyId message in a failed pod's artifact-upload logs (visible via kubectl logs <pod-name> -n argo -c wait) means the values in minio-credentials do not match the MINIO_ROOT_USER/MINIO_ROOT_PASSWORD environment variables on the MinIO deployment. Fix by recreating the secret with matching values and restarting the workflow controller.
+
+Step 4.4: Diagnose Artifact Retrieval Failures Between Steps
+# List everything actually stored in the bucket for a given workflow
+WORKFLOW_NAME=$(argo list -n argo -o name | head -1)
+kubectl run mc-list --rm -it --restart=Never -n argo --image=minio/mc:latest -- \
+  /bin/sh -c "mc alias set localminio http://minio.argo.svc.cluster.local:9000 minioadmin minioadmin123 && mc ls --recursive localminio/argo-artifacts | grep ${WORKFLOW_NAME#*/}"
+Diagnostic hint: if a downstream step fails with an error resembling "artifact not found" or "key does not exist," it usually means the referenced step name or artifact name in from: "{{steps.<step>.outputs.artifacts.<artifact>}}" does not exactly match the name: used in the producing template's outputs.artifacts list. Artifact and step names are case-sensitive and must match exactly; re-check both templates side by side rather than guessing at the S3 key.
+
+Deliverable for Task 4: you have reproduced and diagnosed one real failure (Step 4.1), and you can explain, for each of the remaining three scenarios, exactly which command or log output would confirm the root cause.
+
+Expected Outcomes
+A working Argo Workflows installation on a local Kubernetes cluster backed by MinIO as the S3-compatible artifact repository
+A multi-step data pipeline and a parallel fan-out/fan-in workflow, both completing successfully and passing artifacts between steps automatically
+Practical experience diagnosing artifact upload, connectivity, permission, and retrieval failures using argo get, argo logs, and mc/kubectl inspection commands
+Troubleshooting
+Symptom: argo submit succeeds but the workflow stays in Pending indefinitely. Diagnostic hint: check kubectl get pods -n argo for the workflow's pod status and kubectl describe pod <pod> -n argo â�� this is often an image pull delay or insufficient cluster resources rather than an artifact problem.
+Symptom: a step fails with a message about the wait container rather than the main container. Diagnostic hint: the wait container is responsible for uploading/downloading artifacts; inspect its logs with kubectl logs <pod-name> -n argo -c wait to see the actual S3 error rather than assuming the application code is at fault.
+Conclusion
+In this lab you configured MinIO as an S3-compatible artifact repository for Argo Workflows, then built workflows that pass files and JSON data between steps using declared artifact inputs and outputs. You progressed from a simple producer/consumer pair to a sequential data processing pipeline and finally to a parallel fan-out/fan-in workflow that aggregated results from independently executed branches. Along the way you learned to read argo get and argo logs output, inspect the wait container, and query MinIO directly to diagnose upload failures, connectivity problems, credential mismatches, and artifact name mismatches. These skills transfer directly to production Argo Workflows deployments, and a natural next step is exploring artifact garbage collection, using archiveLocation overrides per template, and integrating artifact passing with Argo Events for event-driven pipelines.

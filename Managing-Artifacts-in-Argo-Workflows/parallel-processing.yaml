@@ -1,0 +1,109 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: parallel-processing-
+  namespace: argo
+spec:
+  entrypoint: parallel-processing-pipeline
+  templates:
+  - name: parallel-processing-pipeline
+    steps:
+    - - name: process-chunk-1
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "1"
+      - name: process-chunk-2
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "2"
+      - name: process-chunk-3
+        template: chunk-processor
+        arguments:
+          parameters:
+          - name: chunk-id
+            value: "3"
+    - - name: aggregate-results
+        template: aggregator
+        arguments:
+          artifacts:
+          - name: chunk-1-result
+            from: "{{steps.process-chunk-1.outputs.artifacts.chunk-result}}"
+          - name: chunk-2-result
+            from: "{{steps.process-chunk-2.outputs.artifacts.chunk-result}}"
+          - name: chunk-3-result
+            from: "{{steps.process-chunk-3.outputs.artifacts.chunk-result}}"
+
+  - name: chunk-processor
+    inputs:
+      parameters:
+      - name: chunk-id
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json, random
+
+          chunk_id = "{{inputs.parameters.chunk-id}}"
+          records = [{"id": i, "value": round(random.uniform(0, 100), 2)} for i in range(10)]
+          total = round(sum(r["value"] for r in records), 2)
+
+          result = {
+              "chunk_id": chunk_id,
+              "record_count": len(records),
+              "total": total
+          }
+
+          with open("/tmp/chunk_result.json", "w") as f:
+              json.dump(result, f, indent=2)
+
+          print(f"Chunk {chunk_id} processed: total={total}")
+    outputs:
+      artifacts:
+      - name: chunk-result
+        path: /tmp/chunk_result.json
+
+  - name: aggregator
+    inputs:
+      artifacts:
+      - name: chunk-1-result
+        path: /tmp/chunk_1.json
+      - name: chunk-2-result
+        path: /tmp/chunk_2.json
+      - name: chunk-3-result
+        path: /tmp/chunk_3.json
+    container:
+      image: python:3.9-alpine
+      command: [python, -c]
+      args:
+        - |
+          import json
+
+          chunks = []
+          for path in ["/tmp/chunk_1.json", "/tmp/chunk_2.json", "/tmp/chunk_3.json"]:
+              with open(path) as f:
+                  chunks.append(json.load(f))
+
+          grand_total = round(sum(c["total"] for c in chunks), 2)
+          total_records = sum(c["record_count"] for c in chunks)
+
+          summary = (
+              f"PARALLEL PROCESSING SUMMARY\n"
+              f"============================\n"
+              f"Chunks processed: {len(chunks)}\n"
+              f"Total records: {total_records}\n"
+              f"Grand total: {grand_total}\n"
+          )
+
+          with open("/tmp/summary.txt", "w") as f:
+              f.write(summary)
+
+          print(summary)
+    outputs:
+      artifacts:
+      - name: summary-report
+        path: /tmp/summary.txt

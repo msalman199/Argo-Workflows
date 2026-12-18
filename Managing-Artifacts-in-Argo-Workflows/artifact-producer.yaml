@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-producer-
+  namespace: argo
+spec:
+  entrypoint: produce-artifact
+  templates:
+  - name: produce-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Hello from producer task!" > /tmp/message.txt
+          echo "Generated at: Fri Dec 18 04:48:08 UTC 2026" >> /tmp/message.txt
+          cat /tmp/message.txt
+    outputs:
+      artifacts:
+      - name: message-file
+        path: /tmp/message.txt

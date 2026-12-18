@@ -1,0 +1,45 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: producer-consumer-
+  namespace: argo
+spec:
+  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - name: produce
+        template: produce-artifact
+    - - name: consume
+        template: consume-artifact
+        arguments:
+          artifacts:
+          - name: input-message
+            from: "{{steps.produce.outputs.artifacts.message-file}}"
+
+  - name: produce-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Hello from producer task!" > /tmp/message.txt
+          echo "Generated at: Fri Dec 18 04:52:53 UTC 2026" >> /tmp/message.txt
+    outputs:
+      artifacts:
+      - name: message-file
+        path: /tmp/message.txt
+
+  - name: consume-artifact
+    inputs:
+      artifacts:
+      - name: input-message
+        path: /tmp/input-message.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Received artifact content:"
+          cat /tmp/input-message.txt
+          echo "Processing complete!"
