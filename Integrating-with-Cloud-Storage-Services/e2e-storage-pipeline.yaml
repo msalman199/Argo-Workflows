@@ -1,0 +1,176 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: e2e-storage-test-
+  namespace: argo
+spec:
+  entrypoint: e2e-pipeline
+  templates:
+  - name: e2e-pipeline
+    dag:
+      tasks:
+      - name: initialize
+        template: init-pipeline
+      - name: generate-data
+        template: data-generator
+        dependencies: [initialize]
+      - name: process-data
+        template: data-processor
+        dependencies: [generate-data]
+        arguments:
+          artifacts:
+          - name: raw-data
+            from: "{{tasks.generate-data.outputs.artifacts.generated-data}}"
+      - name: validate-storage
+        template: storage-validator
+        dependencies: [process-data]
+        arguments:
+          artifacts:
+          - name: processed-data
+            from: "{{tasks.process-data.outputs.artifacts.processed-output}}"
+      - name: cleanup-test
+        template: cleanup
+        dependencies: [validate-storage]
+
+  - name: init-pipeline
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Initializing E2E storage pipeline test..."
+          echo "Pipeline started at: Fri Dec 18 03:58:49 UTC 2026" > /tmp/pipeline-log.txt
+          echo "Test ID: 1797566329" >> /tmp/pipeline-log.txt
+          echo "Initialization completed"
+          cat /tmp/pipeline-log.txt
+    outputs:
+      artifacts:
+      - name: init-log
+        path: /tmp/pipeline-log.txt
+
+  - name: data-generator
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Generating test data..."
+          echo "# Test Data Generation Report" > /tmp/data.txt
+          echo "Generated at: Fri Dec 18 03:58:49 UTC 2026" >> /tmp/data.txt
+          echo "" >> /tmp/data.txt
+          for i in 1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20; do
+            echo "Data point : 213" >> /tmp/data.txt
+          done
+          echo "" >> /tmp/data.txt
+          echo "Total data points: 20" >> /tmp/data.txt
+          echo "Data generation completed"
+          echo "Generated  lines of data"
+    outputs:
+      artifacts:
+      - name: generated-data
+        path: /tmp/data.txt
+
+  - name: data-processor
+    inputs:
+      artifacts:
+      - name: raw-data
+        path: /tmp/input-data.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Processing input data..."
+          echo "# Data Processing Report" > /tmp/processed.txt
+          echo "Processed at: Fri Dec 18 03:58:49 UTC 2026" >> /tmp/processed.txt
+          echo "" >> /tmp/processed.txt
+          echo "Input file analysis:" >> /tmp/processed.txt
+          echo "Lines: " >> /tmp/processed.txt
+          echo "Words: " >> /tmp/processed.txt
+          echo "Characters: " >> /tmp/processed.txt
+          echo "" >> /tmp/processed.txt
+          echo "Processed data summary:" >> /tmp/processed.txt
+          grep "Data point" /tmp/input-data.txt | wc -l >> /tmp/processed.txt
+          echo "Processing completed successfully"
+    outputs:
+      artifacts:
+      - name: processed-output
+        path: /tmp/processed.txt
+
+  - name: storage-validator
+    inputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/validation-input.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Validating storage integration..."
+          echo "# Storage Validation Report" > /tmp/validation.txt
+          echo "Validated at: Fri Dec 18 03:58:49 UTC 2026" >> /tmp/validation.txt
+          echo "" >> /tmp/validation.txt
+          
+          # Validate file retrieval
+          if [ -f "/tmp/validation-input.txt" ]; then
+            echo "✓ Artifact successfully retrieved from storage" >> /tmp/validation.txt
+            FILE_SIZE=
+            echo "✓ File size:  bytes" >> /tmp/validation.txt
+            
+            # Validate content
+            if grep -q "Data Processing Report" /tmp/validation-input.txt; then
+              echo "✓ Content validation passed" >> /tmp/validation.txt
+            else
+              echo "✗ Content validation failed" >> /tmp/validation.txt
+            fi
+            
+            echo "✓ Storage integration test PASSED" >> /tmp/validation.txt
+          else
+            echo "✗ Artifact retrieval failed" >> /tmp/validation.txt
+            echo "✗ Storage integration test FAILED" >> /tmp/validation.txt
+          fi
+          
+          echo "Validation completed"
+          cat /tmp/validation.txt
+    outputs:
+      artifacts:
+      - name: validation-report
+        path: /tmp/validation.txt
+
+  - name: cleanup
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Performing cleanup operations..."
+          echo "# Cleanup Report" > /tmp/cleanup.txt
+          echo "Cleanup performed at: Fri Dec 18 03:58:49 UTC 2026" >> /tmp/cleanup.txt
+          echo "E2E pipeline test completed successfully" >> /tmp/cleanup.txt
+          echo "All artifacts have been stored and validated" >> /tmp/cleanup.txt
+          echo "Cleanup completed"
+          cat /tmp/cleanup.txt
+    outputs:
+      artifacts:
+      - name: cleanup-report
+        path: /tmp/cleanup.txt

@@ -1,0 +1,74 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-retrieval-
+  namespace: argo
+spec:
+  entrypoint: retrieval-test
+  templates:
+  - name: retrieval-test
+    steps:
+    - - name: store-test-data
+        template: create-test-artifact
+    - - name: retrieve-and-validate
+        template: validate-artifact
+        arguments:
+          artifacts:
+          - name: test-data
+            from: "{{steps.store-test-data.outputs.artifacts.test-file}}"
+
+  - name: create-test-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Creating test artifact with unique identifier..."
+          UNIQUE_ID=1797566311
+          echo "Test artifact created at: Fri Dec 18 03:58:31 UTC 2026" > /tmp/test-artifact.txt
+          echo "Unique ID: " >> /tmp/test-artifact.txt
+          echo "Content: This is a test artifact for validation" >> /tmp/test-artifact.txt
+          echo "Size:  bytes" >> /tmp/test-artifact.txt
+          echo "Created test artifact:"
+          cat /tmp/test-artifact.txt
+    outputs:
+      artifacts:
+      - name: test-file
+        path: /tmp/test-artifact.txt
+
+  - name: validate-artifact
+    inputs:
+      artifacts:
+      - name: test-data
+        path: /tmp/retrieved-artifact.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Validating retrieved artifact..."
+          echo "Retrieved artifact contents:"
+          cat /tmp/retrieved-artifact.txt
+          echo ""
+          echo "Validation results:"
+          if [ -f "/tmp/retrieved-artifact.txt" ]; then
+            echo "✓ Artifact file exists"
+            FILE_SIZE=
+            echo "✓ File size:  bytes"
+            if [  -gt 0 ]; then
+              echo "✓ File is not empty"
+            else
+              echo "✗ File is empty"
+              exit 1
+            fi
+            if grep -q "Test artifact created at" /tmp/retrieved-artifact.txt; then
+              echo "✓ Content validation passed"
+            else
+              echo "✗ Content validation failed"
+              exit 1
+            fi
+            echo "✓ Artifact retrieval and validation successful!"
+          else
+            echo "✗ Artifact file not found"
+            exit 1
+          fi

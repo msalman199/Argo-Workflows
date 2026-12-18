@@ -1,0 +1,42 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-storage-
+  namespace: argo
+spec:
+  entrypoint: artifact-example
+  templates:
+  - name: artifact-example
+    steps:
+    - - name: generate-artifact
+        template: generate-data
+    - - name: process-artifact
+        template: process-data
+        arguments:
+          artifacts:
+          - name: input-data
+            from: "{{steps.generate-artifact.outputs.artifacts.generated-data}}"
+
+  - name: generate-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'Sample data for processing' > /tmp/data.txt && echo 'Additional information' >> /tmp/data.txt && cat /tmp/data.txt"]
+    outputs:
+      artifacts:
+      - name: generated-data
+        path: /tmp/data.txt
+
+  - name: process-data
+    inputs:
+      artifacts:
+      - name: input-data
+        path: /tmp/input.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'Processing input data:' && cat /tmp/input.txt && echo 'Processed data:' > /tmp/output.txt && cat /tmp/input.txt | wc -l >> /tmp/output.txt && cat /tmp/output.txt"]
+    outputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/output.txt

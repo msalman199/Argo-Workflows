@@ -1,0 +1,757 @@
+Lab 8: Integrating with Cloud Storage Services
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Configure MinIO as a cloud storage backend for Argo Workflows
+Set up artifact repositories for storing and retrieving workflow data
+Create workflows that store and retrieve artifacts from cloud storage
+Implement data persistence strategies in workflow pipelines
+Test and validate cloud storage integration functionality
+Troubleshoot common cloud storage connectivity issues
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML configuration files
+Knowledge of Linux command-line operations
+Understanding of containerization concepts
+Previous experience with Argo Workflows (recommended)
+Basic knowledge of cloud storage concepts
+Lab Environment Setup
+Al Nafi Cloud Machine: This lab uses a Linux-based cloud machine provided by Al Nafi. Simply click "Start Lab" to access your dedicated environment. The machine comes as bare metal with no pre-installed tools, so you will install all required components during the lab.
+
+Task 1: Configure Cloud Storage Backend
+Subtask 1.1: Install Required Tools
+First, we need to install Docker, Kubernetes (kind), and other essential tools.
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Docker
+sudo apt install -y docker.io
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+
+# Install kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+
+# Install kind (Kubernetes in Docker)
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Install Helm
+curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+# Logout and login again to apply Docker group changes
+newgrp docker
+Subtask 1.2: Create Kubernetes Cluster
+# Create a kind cluster configuration
+cat <<EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30000
+    hostPort: 30000
+    protocol: TCP
+  - containerPort: 30001
+    hostPort: 30001
+    protocol: TCP
+  - containerPort: 30002
+    hostPort: 30002
+    protocol: TCP
+EOF
+
+# Create the cluster
+kind create cluster --config=kind-config.yaml --name=argo-storage-lab
+
+# Verify cluster is running
+kubectl cluster-info
+kubectl get nodes
+Subtask 1.3: Install MinIO as Cloud Storage Backend
+MinIO is an open-source object storage server compatible with Amazon S3 APIs.
+
+# Create MinIO namespace
+kubectl create namespace minio
+
+# Create MinIO deployment
+cat <<EOF > minio-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: minio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+      - name: minio
+        image: minio/minio:latest
+        args:
+        - server
+        - /data
+        - --console-address
+        - ":9001"
+        env:
+        - name: MINIO_ROOT_USER
+          value: "minioadmin"
+        - name: MINIO_ROOT_PASSWORD
+          value: "minioadmin123"
+        ports:
+        - containerPort: 9000
+        - containerPort: 9001
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio-service
+  namespace: minio
+spec:
+  type: NodePort
+  ports:
+  - name: api
+    port: 9000
+    targetPort: 9000
+    nodePort: 30000
+  - name: console
+    port: 9001
+    targetPort: 9001
+    nodePort: 30001
+  selector:
+    app: minio
+EOF
+
+# Deploy MinIO
+kubectl apply -f minio-deployment.yaml
+
+# Wait for MinIO to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/minio -n minio
+
+# Verify MinIO is running
+kubectl get pods -n minio
+kubectl get svc -n minio
+Subtask 1.4: Install Argo Workflows
+# Create argo namespace
+kubectl create namespace argo
+
+# Install Argo Workflows
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/install.yaml
+
+# Wait for Argo components to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/argo-server -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+
+# Create service account with proper permissions
+kubectl create rolebinding default-admin --clusterrole=admin --serviceaccount=argo:default -n argo
+
+# Expose Argo Server
+kubectl patch svc argo-server -n argo -p '{"spec":{"type":"NodePort","ports":[{"port":2746,"targetPort":2746,"nodePort":30002}]}}'
+
+# Verify Argo installation
+kubectl get pods -n argo
+Subtask 1.5: Configure MinIO Client and Create Bucket
+# Install MinIO client (mc)
+wget https://dl.min.io/client/mc/release/linux-amd64/mc
+chmod +x mc
+sudo mv mc /usr/local/bin/
+
+# Configure MinIO client
+mc alias set local http://localhost:30000 minioadmin minioadmin123
+
+# Create bucket for artifacts
+mc mb local/argo-artifacts
+
+# Verify bucket creation
+mc ls local/
+Task 2: Use Argo Workflows to Store and Retrieve Artifacts from Cloud Storage
+Subtask 2.1: Configure Artifact Repository
+# Create artifact repository configuration
+cat <<EOF > artifact-repository.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: artifact-repositories
+  namespace: argo
+  labels:
+    workflows.argoproj.io/configmap-type: artifactRepository
+data:
+  default-v1: |
+    s3:
+      bucket: argo-artifacts
+      endpoint: minio-service.minio.svc.cluster.local:9000
+      insecure: true
+      accessKeySecret:
+        name: minio-credentials
+        key: accesskey
+      secretKeySecret:
+        name: minio-credentials
+        key: secretkey
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+  namespace: argo
+type: Opaque
+data:
+  accesskey: bWluaW9hZG1pbg==  # base64 encoded 'minioadmin'
+  secretkey: bWluaW9hZG1pbjEyMw==  # base64 encoded 'minioadmin123'
+EOF
+
+# Apply the configuration
+kubectl apply -f artifact-repository.yaml
+
+# Verify the configuration
+kubectl get configmap artifact-repositories -n argo -o yaml
+kubectl get secret minio-credentials -n argo
+Subtask 2.2: Create Workflow with Artifact Storage
+# Create a workflow that generates and stores artifacts
+cat <<EOF > artifact-storage-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-storage-
+  namespace: argo
+spec:
+  entrypoint: artifact-example
+  templates:
+  - name: artifact-example
+    steps:
+    - - name: generate-artifact
+        template: generate-data
+    - - name: process-artifact
+        template: process-data
+        arguments:
+          artifacts:
+          - name: input-data
+            from: "{{steps.generate-artifact.outputs.artifacts.generated-data}}"
+
+  - name: generate-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'Sample data for processing' > /tmp/data.txt && echo 'Additional information' >> /tmp/data.txt && cat /tmp/data.txt"]
+    outputs:
+      artifacts:
+      - name: generated-data
+        path: /tmp/data.txt
+
+  - name: process-data
+    inputs:
+      artifacts:
+      - name: input-data
+        path: /tmp/input.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'Processing input data:' && cat /tmp/input.txt && echo 'Processed data:' > /tmp/output.txt && cat /tmp/input.txt | wc -l >> /tmp/output.txt && cat /tmp/output.txt"]
+    outputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/output.txt
+EOF
+
+# Submit the workflow
+kubectl apply -f artifact-storage-workflow.yaml
+
+# Check workflow status
+kubectl get workflows -n argo
+
+# Get detailed workflow information
+WORKFLOW_NAME=$(kubectl get workflows -n argo --no-headers -o custom-columns=":metadata.name" | head -1)
+kubectl describe workflow $WORKFLOW_NAME -n argo
+Subtask 2.3: Create Advanced Workflow with Multiple Artifacts
+# Create a more complex workflow with multiple artifact operations
+cat <<EOF > multi-artifact-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: multi-artifact-
+  namespace: argo
+spec:
+  entrypoint: multi-artifact-pipeline
+  templates:
+  - name: multi-artifact-pipeline
+    dag:
+      tasks:
+      - name: create-config
+        template: generate-config
+      - name: create-data
+        template: generate-dataset
+      - name: merge-files
+        template: merge-artifacts
+        dependencies: [create-config, create-data]
+        arguments:
+          artifacts:
+          - name: config-file
+            from: "{{tasks.create-config.outputs.artifacts.config}}"
+          - name: data-file
+            from: "{{tasks.create-data.outputs.artifacts.dataset}}"
+      - name: analyze-results
+        template: analyze-data
+        dependencies: [merge-files]
+        arguments:
+          artifacts:
+          - name: merged-file
+            from: "{{tasks.merge-files.outputs.artifacts.merged-output}}"
+
+  - name: generate-config
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          cat > /tmp/config.json << 'EOL'
+          {
+            "version": "1.0",
+            "processing_mode": "batch",
+            "output_format": "json",
+            "timestamp": "$(date -Iseconds)"
+          }
+          EOL
+          echo "Generated configuration file:"
+          cat /tmp/config.json
+    outputs:
+      artifacts:
+      - name: config
+        path: /tmp/config.json
+
+  - name: generate-dataset
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Creating sample dataset..."
+          for i in $(seq 1 10); do
+            echo "Record $i: Sample data entry with timestamp $(date)" >> /tmp/dataset.txt
+          done
+          echo "Dataset created with $(wc -l < /tmp/dataset.txt) records"
+          head -5 /tmp/dataset.txt
+    outputs:
+      artifacts:
+      - name: dataset
+        path: /tmp/dataset.txt
+
+  - name: merge-artifacts
+    inputs:
+      artifacts:
+      - name: config-file
+        path: /tmp/config.json
+      - name: data-file
+        path: /tmp/dataset.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Merging configuration and data files..."
+          echo "=== CONFIGURATION ===" > /tmp/merged.txt
+          cat /tmp/config.json >> /tmp/merged.txt
+          echo "" >> /tmp/merged.txt
+          echo "=== DATASET ===" >> /tmp/merged.txt
+          cat /tmp/dataset.txt >> /tmp/merged.txt
+          echo "" >> /tmp/merged.txt
+          echo "=== SUMMARY ===" >> /tmp/merged.txt
+          echo "Config size: $(wc -c < /tmp/config.json) bytes" >> /tmp/merged.txt
+          echo "Dataset size: $(wc -c < /tmp/dataset.txt) bytes" >> /tmp/merged.txt
+          echo "Total records: $(wc -l < /tmp/dataset.txt)" >> /tmp/merged.txt
+          echo "Merge completed successfully"
+    outputs:
+      artifacts:
+      - name: merged-output
+        path: /tmp/merged.txt
+
+  - name: analyze-data
+    inputs:
+      artifacts:
+      - name: merged-file
+        path: /tmp/merged.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Analyzing merged data..."
+          echo "File analysis results:" > /tmp/analysis.txt
+          echo "Total lines: $(wc -l < /tmp/merged.txt)" >> /tmp/analysis.txt
+          echo "Total characters: $(wc -c < /tmp/merged.txt)" >> /tmp/analysis.txt
+          echo "Total words: $(wc -w < /tmp/merged.txt)" >> /tmp/analysis.txt
+          echo "Analysis timestamp: $(date)" >> /tmp/analysis.txt
+          echo "" >> /tmp/analysis.txt
+          echo "Content preview:" >> /tmp/analysis.txt
+          head -10 /tmp/merged.txt >> /tmp/analysis.txt
+          echo "Analysis completed"
+          cat /tmp/analysis.txt
+    outputs:
+      artifacts:
+      - name: analysis-report
+        path: /tmp/analysis.txt
+EOF
+
+# Submit the multi-artifact workflow
+kubectl apply -f multi-artifact-workflow.yaml
+
+# Monitor workflow progress
+sleep 10
+kubectl get workflows -n argo
+Task 3: Test Storage Integration in a Pipeline
+Subtask 3.1: Verify Artifacts in MinIO
+# Check if artifacts are stored in MinIO
+echo "Checking MinIO bucket contents..."
+mc ls local/argo-artifacts/ --recursive
+
+# Get more detailed information about stored objects
+mc ls local/argo-artifacts/ --recursive --summarize
+Subtask 3.2: Create Workflow to Retrieve and Validate Artifacts
+# Create a workflow that retrieves previously stored artifacts
+cat <<EOF > artifact-retrieval-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: artifact-retrieval-
+  namespace: argo
+spec:
+  entrypoint: retrieval-test
+  templates:
+  - name: retrieval-test
+    steps:
+    - - name: store-test-data
+        template: create-test-artifact
+    - - name: retrieve-and-validate
+        template: validate-artifact
+        arguments:
+          artifacts:
+          - name: test-data
+            from: "{{steps.store-test-data.outputs.artifacts.test-file}}"
+
+  - name: create-test-artifact
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Creating test artifact with unique identifier..."
+          UNIQUE_ID=$(date +%s)
+          echo "Test artifact created at: $(date)" > /tmp/test-artifact.txt
+          echo "Unique ID: $UNIQUE_ID" >> /tmp/test-artifact.txt
+          echo "Content: This is a test artifact for validation" >> /tmp/test-artifact.txt
+          echo "Size: $(wc -c < /tmp/test-artifact.txt) bytes" >> /tmp/test-artifact.txt
+          echo "Created test artifact:"
+          cat /tmp/test-artifact.txt
+    outputs:
+      artifacts:
+      - name: test-file
+        path: /tmp/test-artifact.txt
+
+  - name: validate-artifact
+    inputs:
+      artifacts:
+      - name: test-data
+        path: /tmp/retrieved-artifact.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Validating retrieved artifact..."
+          echo "Retrieved artifact contents:"
+          cat /tmp/retrieved-artifact.txt
+          echo ""
+          echo "Validation results:"
+          if [ -f "/tmp/retrieved-artifact.txt" ]; then
+            echo "✓ Artifact file exists"
+            FILE_SIZE=$(wc -c < /tmp/retrieved-artifact.txt)
+            echo "✓ File size: $FILE_SIZE bytes"
+            if [ $FILE_SIZE -gt 0 ]; then
+              echo "✓ File is not empty"
+            else
+              echo "✗ File is empty"
+              exit 1
+            fi
+            if grep -q "Test artifact created at" /tmp/retrieved-artifact.txt; then
+              echo "✓ Content validation passed"
+            else
+              echo "✗ Content validation failed"
+              exit 1
+            fi
+            echo "✓ Artifact retrieval and validation successful!"
+          else
+            echo "✗ Artifact file not found"
+            exit 1
+          fi
+EOF
+
+# Submit the retrieval workflow
+kubectl apply -f artifact-retrieval-workflow.yaml
+
+# Wait for completion and check results
+sleep 15
+kubectl get workflows -n argo
+Subtask 3.3: Create End-to-End Pipeline Test
+# Create a comprehensive pipeline that tests the entire storage integration
+cat <<EOF > e2e-storage-pipeline.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: e2e-storage-test-
+  namespace: argo
+spec:
+  entrypoint: e2e-pipeline
+  templates:
+  - name: e2e-pipeline
+    dag:
+      tasks:
+      - name: initialize
+        template: init-pipeline
+      - name: generate-data
+        template: data-generator
+        dependencies: [initialize]
+      - name: process-data
+        template: data-processor
+        dependencies: [generate-data]
+        arguments:
+          artifacts:
+          - name: raw-data
+            from: "{{tasks.generate-data.outputs.artifacts.generated-data}}"
+      - name: validate-storage
+        template: storage-validator
+        dependencies: [process-data]
+        arguments:
+          artifacts:
+          - name: processed-data
+            from: "{{tasks.process-data.outputs.artifacts.processed-output}}"
+      - name: cleanup-test
+        template: cleanup
+        dependencies: [validate-storage]
+
+  - name: init-pipeline
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Initializing E2E storage pipeline test..."
+          echo "Pipeline started at: $(date)" > /tmp/pipeline-log.txt
+          echo "Test ID: $(date +%s)" >> /tmp/pipeline-log.txt
+          echo "Initialization completed"
+          cat /tmp/pipeline-log.txt
+    outputs:
+      artifacts:
+      - name: init-log
+        path: /tmp/pipeline-log.txt
+
+  - name: data-generator
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Generating test data..."
+          echo "# Test Data Generation Report" > /tmp/data.txt
+          echo "Generated at: $(date)" >> /tmp/data.txt
+          echo "" >> /tmp/data.txt
+          for i in $(seq 1 20); do
+            echo "Data point $i: $(( RANDOM % 1000 ))" >> /tmp/data.txt
+          done
+          echo "" >> /tmp/data.txt
+          echo "Total data points: 20" >> /tmp/data.txt
+          echo "Data generation completed"
+          echo "Generated $(wc -l < /tmp/data.txt) lines of data"
+    outputs:
+      artifacts:
+      - name: generated-data
+        path: /tmp/data.txt
+
+  - name: data-processor
+    inputs:
+      artifacts:
+      - name: raw-data
+        path: /tmp/input-data.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Processing input data..."
+          echo "# Data Processing Report" > /tmp/processed.txt
+          echo "Processed at: $(date)" >> /tmp/processed.txt
+          echo "" >> /tmp/processed.txt
+          echo "Input file analysis:" >> /tmp/processed.txt
+          echo "Lines: $(wc -l < /tmp/input-data.txt)" >> /tmp/processed.txt
+          echo "Words: $(wc -w < /tmp/input-data.txt)" >> /tmp/processed.txt
+          echo "Characters: $(wc -c < /tmp/input-data.txt)" >> /tmp/processed.txt
+          echo "" >> /tmp/processed.txt
+          echo "Processed data summary:" >> /tmp/processed.txt
+          grep "Data point" /tmp/input-data.txt | wc -l >> /tmp/processed.txt
+          echo "Processing completed successfully"
+    outputs:
+      artifacts:
+      - name: processed-output
+        path: /tmp/processed.txt
+
+  - name: storage-validator
+    inputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/validation-input.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Validating storage integration..."
+          echo "# Storage Validation Report" > /tmp/validation.txt
+          echo "Validated at: $(date)" >> /tmp/validation.txt
+          echo "" >> /tmp/validation.txt
+          
+          # Validate file retrieval
+          if [ -f "/tmp/validation-input.txt" ]; then
+            echo "✓ Artifact successfully retrieved from storage" >> /tmp/validation.txt
+            FILE_SIZE=$(wc -c < /tmp/validation-input.txt)
+            echo "✓ File size: $FILE_SIZE bytes" >> /tmp/validation.txt
+            
+            # Validate content
+            if grep -q "Data Processing Report" /tmp/validation-input.txt; then
+              echo "✓ Content validation passed" >> /tmp/validation.txt
+            else
+              echo "✗ Content validation failed" >> /tmp/validation.txt
+            fi
+            
+            echo "✓ Storage integration test PASSED" >> /tmp/validation.txt
+          else
+            echo "✗ Artifact retrieval failed" >> /tmp/validation.txt
+            echo "✗ Storage integration test FAILED" >> /tmp/validation.txt
+          fi
+          
+          echo "Validation completed"
+          cat /tmp/validation.txt
+    outputs:
+      artifacts:
+      - name: validation-report
+        path: /tmp/validation.txt
+
+  - name: cleanup
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: |
+        - |
+          echo "Performing cleanup operations..."
+          echo "# Cleanup Report" > /tmp/cleanup.txt
+          echo "Cleanup performed at: $(date)" >> /tmp/cleanup.txt
+          echo "E2E pipeline test completed successfully" >> /tmp/cleanup.txt
+          echo "All artifacts have been stored and validated" >> /tmp/cleanup.txt
+          echo "Cleanup completed"
+          cat /tmp/cleanup.txt
+    outputs:
+      artifacts:
+      - name: cleanup-report
+        path: /tmp/cleanup.txt
+EOF
+
+# Submit the E2E pipeline
+kubectl apply -f e2e-storage-pipeline.yaml
+
+# Monitor the pipeline execution
+echo "Monitoring E2E pipeline execution..."
+sleep 20
+kubectl get workflows -n argo
+
+# Get detailed status of the latest workflow
+LATEST_WORKFLOW=$(kubectl get workflows -n argo --sort-by=.metadata.creationTimestamp --no-headers -o custom-columns=":metadata.name" | tail -1)
+echo "Latest workflow: $LATEST_WORKFLOW"
+kubectl describe workflow $LATEST_WORKFLOW -n argo
+Subtask 3.4: Verify Complete Storage Integration
+# Check final state of MinIO storage
+echo "=== Final MinIO Storage State ==="
+mc ls local/argo-artifacts/ --recursive
+
+# Get storage usage statistics
+echo "=== Storage Usage Statistics ==="
+mc du local/argo-artifacts/
+
+# List all workflows and their status
+echo "=== All Workflows Status ==="
+kubectl get workflows -n argo -o wide
+
+# Check Argo server logs for any issues
+echo "=== Argo Server Logs (last 20 lines) ==="
+kubectl logs -n argo deployment/argo-server --tail=20
+
+# Check workflow controller logs
+echo "=== Workflow Controller Logs (last 20 lines) ==="
+kubectl logs -n argo deployment/workflow-controller --tail=20
+
+# Verify MinIO is still running
+echo "=== MinIO Service Status ==="
+kubectl get pods -n minio
+kubectl get svc -n minio
+Troubleshooting Common Issues
+Issue 1: MinIO Connection Problems
+# Check MinIO pod status
+kubectl get pods -n minio -o wide
+
+# Check MinIO logs
+kubectl logs -n minio deployment/minio
+
+# Test MinIO connectivity
+curl -I http://localhost:30000/minio/health/live
+Issue 2: Artifact Repository Configuration Issues
+# Verify artifact repository configuration
+kubectl get configmap artifact-repositories -n argo -o yaml
+
+# Check MinIO credentials
+kubectl get secret minio-credentials -n argo -o yaml
+
+# Verify workflow controller can access the configuration
+kubectl logs -n argo deployment/workflow-controller | grep -i artifact
+Issue 3: Workflow Execution Problems
+# Check workflow status in detail
+kubectl describe workflow <workflow-name> -n argo
+
+# Check pod logs for failed steps
+kubectl logs -n argo <pod-name>
+
+# Verify service account permissions
+kubectl get rolebinding -n argo
+Key Concepts Summary
+Artifact Repository: A centralized storage location where Argo Workflows can store and retrieve files between workflow steps.
+
+MinIO: An open-source object storage server that provides S3-compatible APIs, perfect for local development and testing.
+
+Workflow Artifacts: Files or data that are passed between different steps in a workflow, stored persistently in cloud storage.
+
+DAG (Directed Acyclic Graph): A workflow execution pattern where tasks have dependencies and run in a specific order.
+
+ConfigMap: Kubernetes resource used to store configuration data that can be consumed by applications.
+
+Conclusion
+In this lab, you have successfully:
+
+Configured a complete cloud storage backend using MinIO as an S3-compatible object storage service
+Integrated Argo Workflows with cloud storage by setting up artifact repositories and credentials
+Created workflows that store and retrieve artifacts from cloud storage, demonstrating data persistence across workflow steps
+Implemented complex multi-step pipelines that showcase real-world data processing scenarios
+Tested the entire storage integration with comprehensive validation workflows
+Learned troubleshooting techniques for common cloud storage integration issues
+This integration is crucial for production workflows where data needs to persist between steps, be shared across different workflow runs, or be accessed by external systems. The skills you've developed here apply directly to enterprise environments using AWS S3, Google Cloud Storage, or Azure Blob Storage, as the S3-compatible API ensures portability across different cloud providers.
+
+The artifact management capabilities you've implemented enable sophisticated data processing pipelines, machine learning workflows, and automated data analysis systems that require reliable data persistence and sharing mechanisms.
