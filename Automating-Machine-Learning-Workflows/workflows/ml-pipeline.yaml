@@ -1,0 +1,139 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: ml-pipeline-
+  namespace: argo
+spec:
+  entrypoint: ml-pipeline
+
+  volumes:
+  - name: data-volume
+    emptyDir: {}
+
+  templates:
+  - name: ml-pipeline
+    dag:
+      tasks:
+      - name: preprocess-data
+        template: preprocess
+      - name: train-model
+        template: train
+        dependencies: [preprocess-data]
+      - name: test-model
+        template: test
+        dependencies: [train-model]
+      - name: generate-report
+        template: report
+        dependencies: [test-model]
+
+  - name: preprocess
+    inputs:
+      artifacts:
+      - name: raw-data
+        path: /data/sample_data.csv
+        raw:
+          data: |
+            feature1,feature2,feature3,target
+            1.2,2.3,3.4,0
+            2.1,3.2,4.1,1
+            3.4,1.8,2.9,0
+            4.2,5.1,6.3,1
+            2.8,3.9,4.7,1
+            1.9,2.1,3.2,0
+            3.7,4.4,5.8,1
+            2.3,2.8,3.6,0
+            4.1,5.3,6.1,1
+            1.8,2.4,3.1,0
+            5.2,6.1,7.2,1
+            3.1,4.2,5.3,1
+            1.5,2.7,3.8,0
+            4.8,5.9,6.7,1
+            2.4,3.1,4.2,0
+    container:
+      image: ml-workflow:latest
+      imagePullPolicy: Never
+      command: [python3]
+      args:
+      - /app/scripts/preprocess_data.py
+      - --input
+      - /data/sample_data.csv
+      - --output
+      - /data/processed
+      volumeMounts:
+      - name: data-volume
+        mountPath: /data
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "100m"
+        limits:
+          memory: "512Mi"
+          cpu: "500m"
+
+  - name: train
+    container:
+      image: ml-workflow:latest
+      imagePullPolicy: Never
+      command: [python3]
+      args:
+      - /app/scripts/train_model.py
+      - --data
+      - /data/processed
+      - --model
+      - /data/model
+      volumeMounts:
+      - name: data-volume
+        mountPath: /data
+      resources:
+        requests:
+          memory: "512Mi"
+          cpu: "200m"
+        limits:
+          memory: "1Gi"
+          cpu: "1000m"
+
+  - name: test
+    container:
+      image: ml-workflow:latest
+      imagePullPolicy: Never
+      command: [python3]
+      args:
+      - /app/scripts/test_model.py
+      - --data
+      - /data/processed
+      - --model
+      - /data/model
+      - --results
+      - /data/results
+      volumeMounts:
+      - name: data-volume
+        mountPath: /data
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "100m"
+        limits:
+          memory: "512Mi"
+          cpu: "500m"
+
+  - name: report
+    container:
+      image: ml-workflow:latest
+      imagePullPolicy: Never
+      command: [sh, -c]
+      args:
+      - |
+        echo "=== ML Pipeline Execution Report ===" > /data/final_report.txt
+        echo "Timestamp: $(date)" >> /data/final_report.txt
+        echo "" >> /data/final_report.txt
+        echo "Training Metrics:" >> /data/final_report.txt
+        cat /data/model/training_metrics.json >> /data/final_report.txt
+        echo "" >> /data/final_report.txt
+        echo "Test Accuracy:" >> /data/final_report.txt
+        python3 -c "import json; print(json.load(open('/data/results/test_results.json'))['test_accuracy'])" >> /data/final_report.txt
+        echo "" >> /data/final_report.txt
+        echo "Pipeline completed successfully!" >> /data/final_report.txt
+        cat /data/final_report.txt
+      volumeMounts:
+      - name: data-volume
+        mountPath: /data
