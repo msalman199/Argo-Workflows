@@ -1,0 +1,868 @@
+Lab 6: Handling Dependencies in Workflows with Apache Airflow
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the concept of task dependencies in workflow management
+Create Airflow DAGs with sequential and parallel task dependencies
+Implement conditional branching for dynamic task execution paths
+Use Apache Airflow to define, execute, and monitor complex task dependencies
+Validate workflow behavior through automated dependency checks
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Python programming fundamentals (functions, file I/O)
+Basic understanding of task scheduling and workflow concepts
+Experience with a text editor (nano, vim, or similar)
+This lab is performed in an isolated, self-owned practice environment (a personal Linux VM or cloud lab machine) for educational purposes. All required software is installed during the lab.
+
+Required installations (exact commands, run in order):
+
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv
+
+mkdir -p ~/workflow-lab
+cd ~/workflow-lab
+python3 -m venv airflow-env
+source airflow-env/bin/activate
+
+export AIRFLOW_HOME=~/workflow-lab
+pip install --upgrade pip
+pip install "apache-airflow==2.7.3" --constraint \
+  "https://raw.githubusercontent.com/apache/airflow/constraints-2.7.3/constraints-3.8.txt"
+Note: the --constraint flag pins compatible dependency versions, which is the officially documented way to install Airflow with pip. If your Python version is not 3.8, replace the 3.8 in the constraints URL with your installed major.minor version (check with python3 --version).
+
+Task 1: Set Up the Workflow Environment and a Sequential DAG
+Subtask 1.1: Initialize Airflow
+export AIRFLOW_HOME=~/workflow-lab
+mkdir -p $AIRFLOW_HOME/dags $AIRFLOW_HOME/scripts
+
+airflow db migrate
+
+airflow users create \
+    --username admin \
+    --firstname Admin \
+    --lastname User \
+    --role Admin \
+    --email admin@example.com \
+    --password admin123
+Expected output (abridged) from airflow db migrate:
+
+DB: sqlite:////home/student/workflow-lab/airflow.db
+Performing upgrade to the metadata database
+...
+Upgrades done
+Deliverable: an initialized Airflow metadata database and an admin user created. Confirm with:
+
+airflow users list
+Expected output:
+
+id | username | email             | first_name | last_name | roles
+1  | admin    | admin@example.com | Admin      | User      | Admin
+Subtask 1.2: Create a Sequential Dependency DAG
+nano ~/workflow-lab/dags/basic_dependencies.py
+Add the following complete content:
+
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+import os
+
+default_args = {
+    'owner': 'workflow-lab',
+    'depends_on_past': False,
+    'start_date': datetime(2024, 1, 1),
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 1,
+    'retry_delay': timedelta(minutes=5),
+}
+
+dag = DAG(
+    'basic_dependencies_workflow',
+    default_args=default_args,
+    description='A workflow demonstrating basic sequential task dependencies',
+    schedule_interval=timedelta(hours=1),
+    catchup=False,
+    tags=['dependencies', 'basic'],
+)
+
+
+def prepare_data():
+    """Simulate data preparation"""
+    data_dir = "/tmp/workflow_data"
+    os.makedirs(data_dir, exist_ok=True)
+
+    with open(f"{data_dir}/raw_data.txt", "w") as f:
+        f.write("sample,data,for,processing\n")
+        f.write("row1,value1,100,active\n")
+        f.write("row2,value2,200,inactive\n")
+        f.write("row3,value3,150,active\n")
+
+    print("Data preparation completed")
+    return f"{data_dir}/raw_data.txt"
+
+
+prepare_data_task = PythonOperator(
+    task_id='prepare_data',
+    python_callable=prepare_data,
+    dag=dag,
+)
+
+validate_data_task = BashOperator(
+    task_id='validate_data',
+    bash_command='''
+    if [ -f /tmp/workflow_data/raw_data.txt ]; then
+        echo "Data file exists and is valid"
+        wc -l /tmp/workflow_data/raw_data.txt
+    else
+        echo "Data validation failed"
+        exit 1
+    fi
+    ''',
+    dag=dag,
+)
+
+
+def process_data():
+    """Process the validated data"""
+    input_file = "/tmp/workflow_data/raw_data.txt"
+    output_file = "/tmp/workflow_data/processed_data.txt"
+
+    with open(input_file, "r") as infile, open(output_file, "w") as outfile:
+        lines = infile.readlines()
+        outfile.write("processed_" + lines[0])
+
+        for line in lines[1:]:
+            if "active" in line:
+                outfile.write("processed_" + line)
+
+    print(f"Data processing completed. Output: {output_file}")
+    return output_file
+
+
+process_data_task = PythonOperator(
+    task_id='process_data',
+    python_callable=process_data,
+    dag=dag,
+)
+
+generate_report_task = BashOperator(
+    task_id='generate_report',
+    bash_command='''
+    echo "Generating workflow report..."
+    echo "Report Date: $(date)" > /tmp/workflow_data/report.txt
+    echo "Processed Records:" >> /tmp/workflow_data/report.txt
+    cat /tmp/workflow_data/processed_data.txt >> /tmp/workflow_data/report.txt
+    echo "Report generation completed"
+    ''',
+    dag=dag,
+)
+
+prepare_data_task >> validate_data_task >> process_data_task >> generate_report_task
+Subtask 1.3: Run and Verify the Sequential DAG
+airflow dags list
+Expected output (should include your new DAG):
+
+dag_id                       | filepath                | owner        | paused
+==============================+=========================+==============+=======
+basic_dependencies_workflow  | basic_dependencies.py   | workflow-lab | True
+Test the DAG end to end without needing the scheduler or webserver running:
+
+airflow dags test basic_dependencies_workflow 2024-01-01
+Expected result: log output showing each task (prepare_data, validate_data, process_data, generate_report) run in order, ending with Marking run <DagRun ...> successful.
+
+Verify the produced files:
+
+cat /tmp/workflow_data/report.txt
+Expected output:
+
+Report Date: <current date/time>
+Processed Records:
+processed_sample,data,for,processing
+processed_row1,value1,100,active
+processed_row3,value3,150,active
+Deliverable: the basic_dependencies_workflow DAG runs successfully end to end, and /tmp/workflow_data/report.txt contains only the active rows, proving the sequential dependency chain (prepare_data >> validate_data >> process_data >> generate_report) executed correctly and in order.
+
+Task 2: Parallel and Conditional Dependencies
+Subtask 2.1: Create a Parallel Dependency DAG
+nano ~/workflow-lab/dags/parallel_dependencies.py
+Add the following complete content:
+
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+import random
+
+default_args = {
+    'owner': 'workflow-lab',
+    'depends_on_past': False,
+    'start_date': datetime(2024, 1, 1),
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 1,
+    'retry_delay': timedelta(minutes=2),
+}
+
+dag = DAG(
+    'parallel_dependencies_workflow',
+    default_args=default_args,
+    description='A workflow demonstrating parallel task dependencies',
+    schedule_interval=timedelta(hours=2),
+    catchup=False,
+    tags=['dependencies', 'parallel'],
+)
+
+start_task = BashOperator(
+    task_id='start_workflow',
+    bash_command='echo "Starting parallel workflow at $(date)"',
+    dag=dag,
+)
+
+
+def process_dataset(letter, low, high):
+    """Process a dataset and write a result file"""
+    print(f"Processing dataset {letter}...")
+    records = random.randint(low, high)
+
+    with open(f"/tmp/dataset_{letter}_result.txt", "w") as f:
+        f.write(f"Dataset {letter.upper()} processing completed\n")
+        f.write(f"Records processed: {records}\n")
+
+    return f"Dataset {letter.upper()} processed successfully"
+
+
+def process_dataset_a():
+    return process_dataset('a', 100, 500)
+
+
+def process_dataset_b():
+    return process_dataset('b', 200, 600)
+
+
+def process_dataset_c():
+    return process_dataset('c', 150, 400)
+
+
+process_a_task = PythonOperator(
+    task_id='process_dataset_a',
+    python_callable=process_dataset_a,
+    dag=dag,
+)
+
+process_b_task = PythonOperator(
+    task_id='process_dataset_b',
+    python_callable=process_dataset_b,
+    dag=dag,
+)
+
+process_c_task = PythonOperator(
+    task_id='process_dataset_c',
+    python_callable=process_dataset_c,
+    dag=dag,
+)
+
+
+def aggregate_results():
+    """Aggregate results from all parallel tasks"""
+    results = []
+
+    for dataset in ['a', 'b', 'c']:
+        try:
+            with open(f"/tmp/dataset_{dataset}_result.txt", "r") as f:
+                content = f.read()
+                results.append(f"Dataset {dataset.upper()}:\n{content}")
+        except FileNotFoundError:
+            results.append(f"Dataset {dataset.upper()}: Processing failed\n")
+
+    with open("/tmp/aggregated_results.txt", "w") as f:
+        f.write("AGGREGATED PROCESSING RESULTS\n")
+        f.write("=" * 40 + "\n")
+        f.write(f"Aggregation completed at: {datetime.now()}\n\n")
+        f.write("\n".join(results))
+
+    print("Results aggregation completed")
+    return "/tmp/aggregated_results.txt"
+
+
+aggregate_task = PythonOperator(
+    task_id='aggregate_results',
+    python_callable=aggregate_results,
+    dag=dag,
+)
+
+end_task = BashOperator(
+    task_id='end_workflow',
+    bash_command='''
+    echo "Workflow completed at $(date)"
+    echo "Final results:"
+    cat /tmp/aggregated_results.txt
+    ''',
+    dag=dag,
+)
+
+start_task >> [process_a_task, process_b_task, process_c_task]
+[process_a_task, process_b_task, process_c_task] >> aggregate_task >> end_task
+Run it:
+
+airflow dags test parallel_dependencies_workflow 2024-01-01
+Expected output: process_dataset_a, process_dataset_b, and process_dataset_c appear in the logs in a non-deterministic relative order (since they run in parallel), but aggregate_results only starts after all three finish. Verify with:
+
+cat /tmp/aggregated_results.txt
+Expected output:
+
+AGGREGATED PROCESSING RESULTS
+========================================
+Aggregation completed at: <timestamp>
+
+Dataset A:
+Dataset A processing completed
+Records processed: <100-500>
+
+Dataset B:
+Dataset B processing completed
+Records processed: <200-600>
+
+Dataset C:
+Dataset C processing completed
+Records processed: <150-400>
+Subtask 2.2: Create a Conditional Branching DAG
+nano ~/workflow-lab/dags/conditional_workflow.py
+Add the following complete content:
+
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator, BranchPythonOperator
+from airflow.operators.empty import EmptyOperator
+from airflow.utils.trigger_rule import TriggerRule
+import random
+import os
+
+default_args = {
+    'owner': 'workflow-lab',
+    'depends_on_past': False,
+    'start_date': datetime(2024, 1, 1),
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 1,
+    'retry_delay': timedelta(minutes=3),
+}
+
+dag = DAG(
+    'conditional_workflow',
+    default_args=default_args,
+    description='A workflow demonstrating conditional branching',
+    schedule_interval=timedelta(hours=6),
+    catchup=False,
+    tags=['conditional', 'branching'],
+)
+
+
+def check_data_quality(**context):
+    """Check data quality and push a score via XCom"""
+    quality_score = random.randint(1, 100)
+
+    os.makedirs("/tmp/quality_check", exist_ok=True)
+    with open("/tmp/quality_check/quality_report.txt", "w") as f:
+        f.write(f"Data Quality Score: {quality_score}\n")
+        f.write(f"Check performed at: {datetime.now()}\n")
+
+    print(f"Data quality score: {quality_score}")
+    context['task_instance'].xcom_push(key='quality_score', value=quality_score)
+
+
+def choose_processing_branch(**context):
+    """Branch to the correct task_id based on quality score"""
+    score = context['task_instance'].xcom_pull(
+        task_ids='check_data_quality', key='quality_score'
+    )
+    print(f"Branching based on quality score: {score}")
+
+    if score >= 80:
+        return 'high_quality_processing'
+    elif score >= 50:
+        return 'standard_processing'
+    else:
+        return 'data_cleaning_required'
+
+
+start_task = EmptyOperator(task_id='start_conditional_workflow', dag=dag)
+
+data_quality_task = PythonOperator(
+    task_id='check_data_quality',
+    python_callable=check_data_quality,
+    dag=dag,
+)
+
+branch_task = BranchPythonOperator(
+    task_id='choose_processing_branch',
+    python_callable=choose_processing_branch,
+    dag=dag,
+)
+
+high_quality_task = BashOperator(
+    task_id='high_quality_processing',
+    bash_command='''
+    echo "Executing high-quality data processing..."
+    mkdir -p /tmp/processing_results
+    echo "High-quality processing completed at $(date)" > /tmp/processing_results/high_quality.txt
+    echo "Applied advanced algorithms and optimizations" >> /tmp/processing_results/high_quality.txt
+    ''',
+    dag=dag,
+)
+
+standard_processing_task = BashOperator(
+    task_id='standard_processing',
+    bash_command='''
+    echo "Executing standard data processing..."
+    mkdir -p /tmp/processing_results
+    echo "Standard processing completed at $(date)" > /tmp/processing_results/standard.txt
+    echo "Applied standard processing algorithms" >> /tmp/processing_results/standard.txt
+    ''',
+    dag=dag,
+)
+
+
+def clean_and_process_data():
+    """Clean data and then process"""
+    print("Data quality is low, performing cleaning...")
+
+    os.makedirs("/tmp/processing_results", exist_ok=True)
+
+    with open("/tmp/processing_results/cleaned_data.txt", "w") as f:
+        f.write(f"Data cleaning completed at: {datetime.now()}\n")
+        f.write("Removed invalid records\n")
+        f.write("Applied data normalization\n")
+
+    with open("/tmp/processing_results/cleaned_processing.txt", "w") as f:
+        f.write(f"Processing after cleaning completed at: {datetime.now()}\n")
+        f.write("Data is now ready for analysis\n")
+
+    return "Data cleaned and processed successfully"
+
+
+data_cleaning_task = PythonOperator(
+    task_id='data_cleaning_required',
+    python_callable=clean_and_process_data,
+    dag=dag,
+)
+
+
+def generate_final_report():
+    """Generate final report based on whichever processing path ran"""
+    processing_files = {
+        'high_quality': '/tmp/processing_results/high_quality.txt',
+        'standard': '/tmp/processing_results/standard.txt',
+        'cleaned': '/tmp/processing_results/cleaned_processing.txt'
+    }
+
+    report_content = ["FINAL PROCESSING REPORT", "=" * 30]
+    report_content.append(f"Report generated at: {datetime.now()}")
+
+    for process_type, file_path in processing_files.items():
+        if os.path.exists(file_path):
+            report_content.append(f"\nProcessing type: {process_type.upper()}")
+            with open(file_path, 'r') as f:
+                report_content.append(f.read())
+
+    with open("/tmp/processing_results/final_report.txt", "w") as f:
+        f.write("\n".join(report_content))
+
+    print("Final report generated successfully")
+    return "/tmp/processing_results/final_report.txt"
+
+
+join_task = PythonOperator(
+    task_id='generate_final_report',
+    python_callable=generate_final_report,
+    trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,
+    dag=dag,
+)
+
+end_task = BashOperator(
+    task_id='end_conditional_workflow',
+    bash_command='''
+    echo "Conditional workflow completed"
+    echo "Final report contents:"
+    cat /tmp/processing_results/final_report.txt
+    ''',
+    trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,
+    dag=dag,
+)
+
+start_task >> data_quality_task >> branch_task
+branch_task >> [high_quality_task, standard_processing_task, data_cleaning_task]
+[high_quality_task, standard_processing_task, data_cleaning_task] >> join_task >> end_task
+Run it several times to see different branches trigger (the quality score is random):
+
+airflow dags test conditional_workflow 2024-01-01
+Expected output: in the task logs you will see only ONE of high_quality_processing, standard_processing, or data_cleaning_required actually execute (the other two are marked skipped), followed by generate_final_report and end_conditional_workflow both succeeding.
+
+Verify:
+
+cat /tmp/processing_results/final_report.txt
+Example expected output (contents vary depending on which branch ran):
+
+FINAL PROCESSING REPORT
+==============================
+Report generated at: <timestamp>
+
+Processing type: STANDARD
+Standard processing completed at <date>
+Applied standard processing algorithms
+Deliverable: the conditional_workflow DAG executes exactly one processing branch per run based on the random quality score, skips the other branches, and the join task still runs afterward. This demonstrates the BranchPythonOperator combined with TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS.
+
+Task 3: Sensor-Based Dependencies and Automated Validation
+Subtask 3.1: Create a Sensor-Based DAG
+nano ~/workflow-lab/dags/sensor_workflow.py
+Add the following complete content:
+
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+from airflow.sensors.filesystem import FileSensor
+import os
+
+default_args = {
+    'owner': 'workflow-lab',
+    'depends_on_past': False,
+    'start_date': datetime(2024, 1, 1),
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 1,
+    'retry_delay': timedelta(minutes=1),
+}
+
+dag = DAG(
+    'sensor_based_workflow',
+    default_args=default_args,
+    description='A workflow demonstrating sensor-based dependencies',
+    schedule_interval=timedelta(hours=4),
+    catchup=False,
+    tags=['sensors', 'dependencies'],
+)
+
+
+def create_trigger_file():
+    """Create a trigger file immediately (no sleep, to keep the lab test fast)"""
+    os.makedirs("/tmp/sensor_demo", exist_ok=True)
+    with open("/tmp/sensor_demo/trigger.txt", "w") as f:
+        f.write(f"Trigger file created at: {datetime.now()}\n")
+        f.write("This file triggers the next phase of processing\n")
+
+    print("Trigger file created successfully")
+    return "/tmp/sensor_demo/trigger.txt"
+
+
+create_trigger_task = PythonOperator(
+    task_id='create_trigger_file',
+    python_callable=create_trigger_file,
+    dag=dag,
+)
+
+wait_for_trigger = FileSensor(
+    task_id='wait_for_trigger_file',
+    filepath='/tmp/sensor_demo/trigger.txt',
+    fs_conn_id='fs_default',
+    poke_interval=5,
+    timeout=60,
+    dag=dag,
+)
+
+
+def process_after_trigger():
+    """Process data after the sensor confirms the trigger file exists"""
+    with open("/tmp/sensor_demo/trigger.txt", "r") as f:
+        trigger_content = f.read()
+
+    with open("/tmp/sensor_demo/processing_result.txt", "w") as f:
+        f.write("SENSOR-TRIGGERED PROCESSING RESULT\n")
+        f.write("=" * 40 + "\n")
+        f.write(f"Processing started at: {datetime.now()}\n")
+        f.write(f"Trigger file content:\n{trigger_content}\n")
+        f.write("Processing completed successfully\n")
+
+    print("Sensor-triggered processing completed")
+    return "/tmp/sensor_demo/processing_result.txt"
+
+
+process_task = PythonOperator(
+    task_id='process_with_resources',
+    python_callable=process_after_trigger,
+    dag=dag,
+)
+
+cleanup_task = BashOperator(
+    task_id='cleanup_sensor_files',
+    bash_command='''
+    echo "Sensor demo files:"
+    ls -la /tmp/sensor_demo/
+    echo "Sensor workflow completed successfully"
+    ''',
+    dag=dag,
+)
+
+create_trigger_task >> wait_for_trigger >> process_task >> cleanup_task
+Note: FileSensor requires a filesystem connection. Airflow ships a default one named fs_default pointing at the local filesystem root, which is why fs_conn_id='fs_default' works without extra setup. Run it:
+
+airflow dags test sensor_based_workflow 2024-01-01
+Expected output: wait_for_trigger_file logs repeated "poking" attempts until it finds the file, then all downstream tasks succeed.
+
+cat /tmp/sensor_demo/processing_result.txt
+Expected output:
+
+SENSOR-TRIGGERED PROCESSING RESULT
+========================================
+Processing started at: <timestamp>
+Trigger file content:
+Trigger file created at: <timestamp>
+This file triggers the next phase of processing
+
+Processing completed successfully
+Subtask 3.2: Build an Automated Dependency Validation Script
+This script checks that every DAG from Tasks 1-3 produced the expected files, and reports a clear pass/fail summary with an exit code suitable for CI use.
+
+nano ~/workflow-lab/scripts/validate_dependencies.py
+Add the following complete content:
+
+#!/usr/bin/env python3
+import os
+import sys
+from datetime import datetime
+
+
+def validate_file_exists(filepath, description):
+    """Validate that a file exists"""
+    if os.path.exists(filepath):
+        print(f"PASS: {description} - File exists: {filepath}")
+        return True
+    else:
+        print(f"FAIL: {description} - File missing: {filepath}")
+        return False
+
+
+def validate_file_content(filepath, expected_content, description):
+    """Validate file contains expected content"""
+    try:
+        with open(filepath, 'r') as f:
+            content = f.read()
+            if expected_content in content:
+                print(f"PASS: {description} - Content validation passed")
+                return True
+            else:
+                print(f"FAIL: {description} - Expected content not found")
+                return False
+    except FileNotFoundError:
+        print(f"FAIL: {description} - File not found: {filepath}")
+        return False
+
+
+def validate_basic_dependencies():
+    """Validate basic dependencies workflow results"""
+    print("\nValidating Basic Dependencies Workflow:")
+    print("-" * 40)
+
+    results = []
+    results.append(validate_file_exists(
+        "/tmp/workflow_data/raw_data.txt", "Data preparation task"))
+    results.append(validate_file_exists(
+        "/tmp/workflow_data/processed_data.txt", "Data processing task"))
+    results.append(validate_file_exists(
+        "/tmp/workflow_data/report.txt", "Report generation task"))
+    results.append(validate_file_content(
+        "/tmp/workflow_data/report.txt", "Report Date:", "Report content validation"))
+
+    return all(results)
+
+
+def validate_parallel_dependencies():
+    """Validate parallel dependencies workflow results"""
+    print("\nValidating Parallel Dependencies Workflow:")
+    print("-" * 40)
+
+    results = []
+    for dataset in ['a', 'b', 'c']:
+        results.append(validate_file_exists(
+            f"/tmp/dataset_{dataset}_result.txt", f"Dataset {dataset.upper()} processing"))
+
+    results.append(validate_file_exists(
+        "/tmp/aggregated_results.txt", "Results aggregation"))
+    results.append(validate_file_content(
+        "/tmp/aggregated_results.txt", "AGGREGATED PROCESSING RESULTS",
+        "Aggregation content validation"))
+
+    return all(results)
+
+
+def validate_conditional_workflow():
+    """Validate conditional workflow results"""
+    print("\nValidating Conditional Workflow:")
+    print("-" * 40)
+
+    results = []
+    results.append(validate_file_exists(
+        "/tmp/quality_check/quality_report.txt", "Data quality check"))
+
+    processing_paths = [
+        "/tmp/processing_results/high_quality.txt",
+        "/tmp/processing_results/standard.txt",
+        "/tmp/processing_results/cleaned_processing.txt"
+    ]
+
+    path_executed = any(os.path.exists(path) for path in processing_paths)
+    if path_executed:
+        print("PASS: At least one processing path was executed")
+        results.append(True)
+    else:
+        print("FAIL: No processing path was executed")
+        results.append(False)
+
+    results.append(validate_file_exists(
+        "/tmp/processing_results/final_report.txt", "Final report generation"))
+
+    return all(results)
+
+
+def validate_sensor_workflow():
+    """Validate sensor-based workflow results"""
+    print("\nValidating Sensor-Based Workflow:")
+    print("-" * 40)
+
+    results = []
+    results.append(validate_file_exists(
+        "/tmp/sensor_demo/trigger.txt", "Trigger file creation"))
+
+    if os.path.exists("/tmp/sensor_demo/processing_result.txt"):
+        print("PASS: Sensor-triggered processing completed")
+        results.append(validate_file_content(
+            "/tmp/sensor_demo/processing_result.txt",
+            "SENSOR-TRIGGERED PROCESSING RESULT",
+            "Sensor processing content"))
+    else:
+        print("WARNING: Sensor processing result not found (sensor may not have run yet)")
+        results.append(False)
+
+    return all(results)
+
+
+def main():
+    """Main validation function: runs all checks and reports a pass/fail summary"""
+    print("WORKFLOW DEPENDENCY VALIDATION")
+    print("=" * 50)
+    print(f"Validation started at: {datetime.now()}")
+
+    validation_names = [
+        "Basic Sequential Dependencies",
+        "Parallel Dependencies",
+        "Conditional Branching",
+        "Sensor-Based Dependencies",
+    ]
+
+    validation_results = [
+        validate_basic_dependencies(),
+        validate_parallel_dependencies(),
+        validate_conditional_workflow(),
+        validate_sensor_workflow(),
+    ]
+
+    print("\nVALIDATION SUMMARY:")
+    print("-" * 20)
+
+    passed = sum(validation_results)
+    total = len(validation_results)
+
+    for name, result in zip(validation_names, validation_results):
+        status = "PASS" if result else "FAIL"
+        print(f"{status}: {name}")
+
+    print("-" * 20)
+    print(f"Total checks: {total}")
+    print(f"Passed: {passed}")
+    print(f"Failed: {total - passed}")
+    print(f"Validation finished at: {datetime.now()}")
+
+    if passed == total:
+        print("\nOVERALL RESULT: ALL VALIDATIONS PASSED")
+        sys.exit(0)
+    else:
+        print("\nOVERALL RESULT: ONE OR MORE VALIDATIONS FAILED")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+Run the validation after all three DAGs have been tested at least once:
+
+chmod +x ~/workflow-lab/scripts/validate_dependencies.py
+python3 ~/workflow-lab/scripts/validate_dependencies.py
+echo "Exit code: $?"
+Expected output (when everything ran successfully):
+
+WORKFLOW DEPENDENCY VALIDATION
+==================================================
+Validation started at: <timestamp>
+
+Validating Basic Dependencies Workflow:
+----------------------------------------
+PASS: Data preparation task - File exists: /tmp/workflow_data/raw_data.txt
+PASS: Data processing task - File exists: /tmp/workflow_data/processed_data.txt
+PASS: Report generation task - File exists: /tmp/workflow_data/report.txt
+PASS: Report content validation - Content validation passed
+
+Validating Parallel Dependencies Workflow:
+----------------------------------------
+PASS: Dataset A processing - File exists: /tmp/dataset_a_result.txt
+PASS: Dataset B processing - File exists: /tmp/dataset_b_result.txt
+PASS: Dataset C processing - File exists: /tmp/dataset_c_result.txt
+PASS: Results aggregation - File exists: /tmp/aggregated_results.txt
+PASS: Aggregation content validation - Content validation passed
+
+Validating Conditional Workflow:
+----------------------------------------
+PASS: Data quality check - File exists: /tmp/quality_check/quality_report.txt
+PASS: At least one processing path was executed
+PASS: Final report generation - File exists: /tmp/processing_results/final_report.txt
+
+Validating Sensor-Based Workflow:
+----------------------------------------
+PASS: Trigger file creation - File exists: /tmp/sensor_demo/trigger.txt
+PASS: Sensor-triggered processing completed
+PASS: Sensor processing content - Content validation passed
+
+VALIDATION SUMMARY:
+--------------------
+PASS: Basic Sequential Dependencies
+PASS: Parallel Dependencies
+PASS: Conditional Branching
+PASS: Sensor-Based Dependencies
+--------------------
+Total checks: 4
+Passed: 4
+Failed: 0
+Validation finished at: <timestamp>
+
+OVERALL RESULT: ALL VALIDATIONS PASSED
+Exit code: 0
+Deliverable: validate_dependencies.py runs to completion, prints a full pass/fail summary for all four DAGs, and exits with code 0 when every DAG has been run at least once via airflow dags test.
+
+Subtask 3.3 (Optional): Observe Dependencies in the Airflow UI
+If you want to visually confirm dependency structure, start the webserver in a second terminal:
+
+source ~/workflow-lab/airflow-env/bin/activate
+export AIRFLOW_HOME=~/workflow-lab
+airflow webserver --port 8080
+Then open http://localhost:8080 in a browser, log in with admin / admin123, select a DAG, and open the "Graph" view. For conditional_workflow you should see the branch task fan out to three downstream tasks, with only one edge highlighted as executed (green) after a run and the other two shown as skipped (light pink/gray), which visually confirms the branching logic tested in Task 2.
+
+Expected Outcomes
+Three working Airflow DAGs demonstrating sequential, parallel, and conditional/sensor-based task dependencies, each verified with airflow dags test
+A complete validate_dependencies.py script that automatically checks all DAG outputs and reports a clear pass/fail summary with a correct exit code
+Practical understanding of >> dependency chaining, list-based fan-out/fan-in, XCom-based branching with BranchPythonOperator, and FileSensor polling behavior
+Troubleshooting
+Symptom: airflow dags test fails with ModuleNotFoundError for a provider (e.g. airflow.sensors.filesystem). Diagnostic hint: confirm you activated the virtual environment (source ~/workflow-lab/airflow-env/bin/activate) and that AIRFLOW_HOME is set in the current shell before running any airflow command.
+Symptom: conditional_workflow always takes the same branch every run. Diagnostic hint: check that choose_processing_branch is pulling the XCom value with the same key that check_data_quality pushed, and remember the branch is random, so run the test several times to see different outcomes.
+Conclusion
+In this lab, you built and validated four Apache Airflow DAGs that each demonstrate a distinct dependency pattern: strict sequential chaining with >>, parallel fan-out/fan-in using task lists, conditional branching driven by BranchPythonOperator and XCom values, and sensor-triggered execution using FileSensor. You also wrote a complete, self-contained validation script that automatically confirms every workflow produced its expected artifacts and reports a clear pass/fail summary with a proper exit code, which is the same pattern used in production CI pipelines to gate deployments on workflow correctness. From here, consider exploring the Airflow UI at localhost:8080 in more depth (Graph, Gantt, and Tree views), experimenting with additional trigger rules such as ALL_FAILED or ONE_SUCCESS, and passing richer data between tasks via XCom instead of intermediate files on disk.
