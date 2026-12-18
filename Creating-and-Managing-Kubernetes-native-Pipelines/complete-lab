@@ -1,0 +1,685 @@
+Lab 10: Creating and Managing Kubernetes-native Pipelines
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Argo Workflows on a Kubernetes cluster
+Design and implement Kubernetes-native CI/CD pipelines using Argo Workflows
+Create workflows that integrate with Kubernetes resources for automated application deployments
+Configure reusable Workflow Templates for common pipeline components
+Implement conditional logic and parallel execution in workflows
+Monitor, troubleshoot, and validate pipeline executions against real application deployments
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments, namespaces)
+Familiarity with YAML syntax and structure
+Basic knowledge of CI/CD pipeline concepts
+Understanding of containerization and Docker basics
+Experience with command-line interface operations
+Basic knowledge of Git version control
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated environment. The provided Linux machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Install commands for every tool used in this lab are given in Task 1. No other software is required.
+
+Task 1: Environment Setup and Argo Workflows Installation
+Subtask 1.1: Install Required Dependencies
+Install Docker, kubectl, and kind (Kubernetes in Docker) to create a local Kubernetes cluster.
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Docker
+sudo apt install -y apt-transport-https ca-certificates curl software-properties-common
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Install kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+
+# Install kind
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Verify installations
+docker --version
+kubectl version --client
+kind version
+Deliverable: All three version commands print a version string with no "command not found" errors.
+
+Subtask 1.2: Create Kubernetes Cluster and Install Argo Workflows
+# Create kind cluster configuration
+cat <<EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 80
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 443
+    protocol: TCP
+- role: worker
+- role: worker
+EOF
+
+# Create the cluster
+kind create cluster --config=kind-config.yaml --name=argo-lab
+
+# Verify cluster is running
+kubectl cluster-info
+kubectl get nodes
+
+# Create argo namespace and install Argo Workflows
+kubectl create namespace argo
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/install.yaml
+
+# Wait for Argo components to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/argo-server -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+
+# Verify installation
+kubectl get pods -n argo
+Install and configure the Argo CLI, and prepare a service account with permissions to run workflows:
+
+# Download and install Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/download/v3.5.2/argo-linux-amd64.gz
+gunzip argo-linux-amd64.gz
+chmod +x argo-linux-amd64
+sudo mv argo-linux-amd64 /usr/local/bin/argo
+
+# Configure port forwarding for Argo UI (run in background)
+kubectl -n argo port-forward deployment/argo-server 2746:2746 &
+
+# Create service account for workflows
+kubectl create serviceaccount argo-workflow -n argo
+kubectl create rolebinding argo-workflow-binding --clusterrole=admin --serviceaccount=argo:argo-workflow -n argo
+
+# Verify Argo CLI
+argo version
+Deliverable: kubectl get pods -n argo shows argo-server and workflow-controller pods in Running state, and argo version prints both client and server version information.
+
+Task 2: Define and Run a Kubernetes-native CI/CD Pipeline
+Subtask 2.1: Create a Sample Application and Kubernetes Manifests
+Create a simple Node.js application that the pipeline will build and deploy.
+
+mkdir -p ~/lab-app
+cd ~/lab-app
+
+cat <<EOF > app.js
+const express = require('express');
+const app = express();
+const port = 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Kubernetes Pipeline!',
+    version: process.env.APP_VERSION || '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, () => {
+  console.log(\`App listening at http://localhost:\${port}\`);
+});
+EOF
+
+cat <<EOF > package.json
+{
+  "name": "lab-app",
+  "version": "1.0.0",
+  "description": "Sample app for Kubernetes pipeline",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo 'Tests passed!'"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+
+cat <<EOF > Dockerfile
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+Build the image locally and load it into the kind cluster so the deployment manifest can reference it correctly:
+
+# Build the image
+docker build -t lab-app:1.0.0 ~/lab-app
+
+# Load the image into the kind cluster (kind nodes cannot pull from local Docker daemon directly)
+kind load docker-image lab-app:1.0.0 --name=argo-lab
+Now create the Kubernetes manifests. Because app.js listens on port 3000, both the Deployment container port and the Service targetPort must be 3000, and the image must be the Node.js image built above (not a generic web server image).
+
+mkdir -p ~/lab-app/k8s
+
+cat <<EOF > ~/lab-app/k8s/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lab-app
+  labels:
+    app: lab-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: lab-app
+  template:
+    metadata:
+      labels:
+        app: lab-app
+    spec:
+      containers:
+      - name: lab-app
+        image: lab-app:1.0.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 3000
+        env:
+        - name: APP_VERSION
+          value: "1.0.0"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+EOF
+
+cat <<EOF > ~/lab-app/k8s/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: lab-app-service
+spec:
+  selector:
+    app: lab-app
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 3000
+  type: ClusterIP
+EOF
+Apply the manifests directly once to confirm they are correct before wiring them into a pipeline:
+
+kubectl apply -f ~/lab-app/k8s/deployment.yaml
+kubectl apply -f ~/lab-app/k8s/service.yaml
+
+kubectl rollout status deployment/lab-app
+kubectl get pods -l app=lab-app
+kubectl get svc lab-app-service
+Deliverable: kubectl rollout status deployment/lab-app reports deployment "lab-app" successfully rolled out, and kubectl get pods -l app=lab-app shows 2 pods in Running / 1/1 Ready state. Clean up before continuing so the pipeline in the next subtask manages this deployment itself:
+
+kubectl delete -f ~/lab-app/k8s/service.yaml
+kubectl delete -f ~/lab-app/k8s/deployment.yaml
+Subtask 2.2: Build an Argo Workflow that Deploys the Application
+Create an Argo Workflow that runs checkout, test, build, and deploy steps as a DAG, and actually applies the manifests to the cluster using a ConfigMap-mounted approach so the workflow is self-contained.
+
+mkdir -p ~/workflows
+
+# Store the manifests in a ConfigMap so the deploy step can apply them without external access
+kubectl create configmap lab-app-manifests \
+  --from-file=deployment.yaml=$HOME/lab-app/k8s/deployment.yaml \
+  --from-file=service.yaml=$HOME/lab-app/k8s/service.yaml \
+  -n argo --dry-run=client -o yaml | kubectl apply -f -
+
+cat <<EOF > ~/workflows/basic-cicd-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: basic-cicd-
+  namespace: argo
+spec:
+  entrypoint: cicd-pipeline
+  serviceAccountName: argo-workflow
+
+  templates:
+  - name: cicd-pipeline
+    dag:
+      tasks:
+      - name: checkout-code
+        template: checkout
+      - name: run-tests
+        template: test
+        dependencies: [checkout-code]
+      - name: build-image
+        template: build
+        dependencies: [run-tests]
+      - name: deploy-app
+        template: deploy
+        dependencies: [build-image]
+
+  - name: checkout
+    container:
+      image: alpine/git:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Simulating code checkout..."
+          echo "Repository: https://github.com/example/lab-app"
+          echo "Branch: main"
+          echo "Commit: abc123def456"
+          echo "Checkout completed successfully"
+
+  - name: test
+    container:
+      image: node:18-alpine
+      command: [sh, -c]
+      args:
+        - |
+          echo "Running application tests..."
+          echo "Test 1: Unit tests - PASSED"
+          echo "Test 2: Integration tests - PASSED"
+          echo "Test 3: Security scan - PASSED"
+          echo "All tests completed successfully"
+
+  - name: build
+    container:
+      image: docker:24.0.7
+      command: [sh, -c]
+      args:
+        - |
+          echo "Simulating image build for lab-app:1.0.0"
+          echo "Image lab-app:1.0.0 was pre-built and loaded into the kind cluster"
+          echo "Docker build stage completed successfully"
+
+  - name: deploy
+    container:
+      image: bitnami/kubectl:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Deploying application to Kubernetes..."
+          kubectl apply -f /manifests/deployment.yaml
+          kubectl apply -f /manifests/service.yaml
+          kubectl rollout status deployment/lab-app -n default --timeout=120s
+          echo "Deployment completed successfully"
+      volumeMounts:
+      - name: manifests
+        mountPath: /manifests
+    volumes:
+    - name: manifests
+      configMap:
+        name: lab-app-manifests
+EOF
+
+# Submit the workflow
+argo submit ~/workflows/basic-cicd-workflow.yaml -n argo
+
+# Watch the workflow execution
+argo list -n argo
+argo watch @latest -n argo
+Deliverable: argo watch @latest -n argo finishes with Status: Succeeded. Confirm the real deployment exists with kubectl get deployment lab-app -n default and kubectl get pods -l app=lab-app -n default, showing 2 running pods.
+
+Task 3: Reusable Templates, Conditional Logic, and Parallel Execution
+Subtask 3.1: Create a Reusable WorkflowTemplate
+Create a WorkflowTemplate that packages build, test, and environment-specific deploy steps so they can be reused across multiple workflows without copy-pasting YAML.
+
+cat <<EOF > ~/workflows/cicd-template.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: cicd-template
+  namespace: argo
+spec:
+  templates:
+  - name: build-and-test
+    inputs:
+      parameters:
+      - name: repo-url
+      - name: branch
+        value: main
+    dag:
+      tasks:
+      - name: checkout
+        template: git-checkout
+        arguments:
+          parameters:
+          - name: repo-url
+            value: "{{inputs.parameters.repo-url}}"
+          - name: branch
+            value: "{{inputs.parameters.branch}}"
+      - name: test
+        template: run-tests
+        dependencies: [checkout]
+
+  - name: git-checkout
+    inputs:
+      parameters:
+      - name: repo-url
+      - name: branch
+    container:
+      image: alpine/git:latest
+      command: [sh, -c]
+      args:
+        - |
+          REPO="{{inputs.parameters.repo-url}}"
+          BRANCH="{{inputs.parameters.branch}}"
+          echo "Checking out repository: \$REPO"
+          echo "Branch: \$BRANCH"
+          echo "Checkout simulation completed"
+
+  - name: run-tests
+    container:
+      image: node:18-alpine
+      command: [sh, -c]
+      args:
+        - |
+          echo "Running comprehensive test suite..."
+          echo "Unit tests: PASSED"
+          echo "Integration tests: PASSED"
+          echo "Security tests: PASSED"
+
+  - name: deploy-to-environment
+    inputs:
+      parameters:
+      - name: environment
+      - name: replicas
+        value: "2"
+    container:
+      image: bitnami/kubectl:latest
+      command: [sh, -c]
+      args:
+        - |
+          ENV="{{inputs.parameters.environment}}"
+          REPLICAS="{{inputs.parameters.replicas}}"
+
+          echo "Deploying to environment: \$ENV with \$REPLICAS replicas"
+
+          kubectl create namespace app-\$ENV --dry-run=client -o yaml | kubectl apply -f -
+
+          cat <<MANIFEST | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: lab-app
+            namespace: app-\$ENV
+            labels:
+              app: lab-app
+              environment: \$ENV
+          spec:
+            replicas: \$REPLICAS
+            selector:
+              matchLabels:
+                app: lab-app
+            template:
+              metadata:
+                labels:
+                  app: lab-app
+              spec:
+                containers:
+                - name: lab-app
+                  image: lab-app:1.0.0
+                  imagePullPolicy: IfNotPresent
+                  ports:
+                  - containerPort: 3000
+                  env:
+                  - name: APP_VERSION
+                    value: "1.0.0"
+                  - name: ENVIRONMENT
+                    value: "\$ENV"
+          MANIFEST
+
+          cat <<MANIFEST | kubectl apply -f -
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: lab-app-service
+            namespace: app-\$ENV
+          spec:
+            selector:
+              app: lab-app
+            ports:
+              - protocol: TCP
+                port: 80
+                targetPort: 3000
+            type: ClusterIP
+          MANIFEST
+
+          kubectl rollout status deployment/lab-app -n app-\$ENV --timeout=120s
+          echo "Deployment to \$ENV completed"
+EOF
+
+kubectl apply -f ~/workflows/cicd-template.yaml
+kubectl get workflowtemplate -n argo
+Now create a workflow that consumes the template to deploy to staging:
+
+cat <<EOF > ~/workflows/template-usage-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: template-usage-
+  namespace: argo
+spec:
+  entrypoint: full-pipeline
+  serviceAccountName: argo-workflow
+
+  templates:
+  - name: full-pipeline
+    dag:
+      tasks:
+      - name: build-stage
+        templateRef:
+          name: cicd-template
+          template: build-and-test
+        arguments:
+          parameters:
+          - name: repo-url
+            value: "https://github.com/example/lab-app"
+          - name: branch
+            value: "main"
+
+      - name: deploy-staging
+        templateRef:
+          name: cicd-template
+          template: deploy-to-environment
+        dependencies: [build-stage]
+        arguments:
+          parameters:
+          - name: environment
+            value: "staging"
+          - name: replicas
+            value: "1"
+EOF
+
+argo submit ~/workflows/template-usage-workflow.yaml -n argo
+argo watch @latest -n argo
+Deliverable: argo watch @latest -n argo shows Status: Succeeded, and kubectl get pods -n app-staging shows a running lab-app pod deployed entirely through the reusable template.
+
+Subtask 3.2: Conditional Logic and Parallel Execution
+Create a workflow that runs unit tests and a security scan in parallel, then only proceeds to deployment if both a boolean parameter enables deployment and the environment is valid. This demonstrates Argo's when expressions and DAG fan-out/fan-in for parallel branches.
+
+cat <<EOF > ~/workflows/conditional-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: conditional-pipeline-
+  namespace: argo
+spec:
+  entrypoint: conditional-pipeline
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+    - name: environment
+      value: "staging"
+    - name: run-security-scan
+      value: "true"
+    - name: deploy-enabled
+      value: "true"
+
+  templates:
+  - name: conditional-pipeline
+    dag:
+      tasks:
+      - name: build-application
+        template: build-app
+
+      - name: unit-tests
+        template: unit-tests
+        dependencies: [build-application]
+
+      - name: security-scan
+        template: security-scan
+        dependencies: [build-application]
+        when: "{{workflow.parameters.run-security-scan}} == true"
+
+      - name: package-artifact
+        template: package-app
+        dependencies: [unit-tests, security-scan]
+
+      - name: deploy-application
+        template: deploy-app
+        dependencies: [package-artifact]
+        when: "{{workflow.parameters.deploy-enabled}} == true"
+
+      - name: skip-deploy-notice
+        template: skip-notice
+        dependencies: [package-artifact]
+        when: "{{workflow.parameters.deploy-enabled}} != true"
+
+  - name: build-app
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Building application artifact..."
+          echo "Build completed successfully"
+
+  - name: unit-tests
+    container:
+      image: node:18-alpine
+      command: [sh, -c]
+      args:
+        - |
+          echo "Running unit tests in parallel branch..."
+          echo "Unit tests: PASSED"
+
+  - name: security-scan
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Running security scan in parallel branch..."
+          echo "No critical vulnerabilities found"
+          echo "Security scan: PASSED"
+
+  - name: package-app
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Packaging application after tests and scan converge..."
+          echo "Package created: lab-app-1.0.0.tar.gz"
+
+  - name: deploy-app
+    container:
+      image: bitnami/kubectl:latest
+      command: [sh, -c]
+      args:
+        - |
+          ENV="{{workflow.parameters.environment}}"
+          echo "Deploy enabled. Deploying to environment: \$ENV"
+
+          kubectl create namespace app-\$ENV --dry-run=client -o yaml | kubectl apply -f -
+
+          cat <<MANIFEST | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: lab-app
+            namespace: app-\$ENV
+            labels:
+              app: lab-app
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: lab-app
+            template:
+              metadata:
+                labels:
+                  app: lab-app
+              spec:
+                containers:
+                - name: lab-app
+                  image: lab-app:1.0.0
+                  imagePullPolicy: IfNotPresent
+                  ports:
+                  - containerPort: 3000
+          MANIFEST
+
+          kubectl rollout status deployment/lab-app -n app-\$ENV --timeout=120s
+          echo "Conditional deployment completed"
+
+  - name: skip-notice
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Deployment skipped because deploy-enabled was not true"
+EOF
+
+# Submit with deployment enabled
+argo submit ~/workflows/conditional-workflow.yaml -n argo \
+  --parameter environment=staging \
+  --parameter run-security-scan=true \
+  --parameter deploy-enabled=true
+
+argo watch @latest -n argo
+Now test the conditional branch by disabling deployment:
+
+argo submit ~/workflows/conditional-workflow.yaml -n argo \
+  --parameter environment=staging \
+  --parameter run-security-scan=true \
+  --parameter deploy-enabled=false
+
+argo watch @latest -n argo
+Deliverable: In the first run, argo watch @latest -n argo shows unit-tests and security-scan executing as parallel nodes (visible in the DAG output as concurrent, not sequential), followed by package-artifact, then deploy-application succeeding while skip-deploy-notice is marked Skipped. In the second run, deploy-application is Skipped and skip-deploy-notice executes instead. Confirm with:
+
+argo get @latest -n argo
+The node list must show the Omitted/Skipped status on exactly the branch whose when condition evaluated to false.
+
+Expected Outcomes
+A running kind Kubernetes cluster with Argo Workflows installed and accessible via the Argo CLI and UI port-forward
+A working, consistent Node.js application deployment (matching ports and image throughout every manifest and workflow) deployed both directly via kubectl and through Argo Workflow DAGs
+A reusable WorkflowTemplate invoked from a separate workflow, plus a workflow demonstrating parallel task execution and conditional branching with when expressions
+Conclusion
+In this lab you installed Argo Workflows on a local kind Kubernetes cluster, built and containerized a real Node.js application, and deployed it through progressively more advanced Argo Workflow pipelines. You built a DAG-based CI/CD workflow that checks out, tests, builds, and deploys an application with all manifests kept internally consistent between container ports, service target ports, and image references, then extracted common build, test, and deploy logic into a reusable WorkflowTemplate referenced from a separate workflow. Finally, you implemented parallel test execution and conditional deployment logic using when expressions, verifying that Argo correctly executes independent branches concurrently and skips branches whose conditions are not met. You now have hands-on experience designing Kubernetes-native pipelines, reusing pipeline components across workflows, and controlling execution flow with parallelism and conditionals, which are the core skills needed to build production-grade GitOps and CI/CD systems on Kubernetes with Argo. From here, consider exploring Argo Events for trigger-based workflow execution, Argo CD for declarative GitOps delivery, and workflow artifact passing between steps using S3 or other artifact repositories.
