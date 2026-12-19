@@ -1,0 +1,44 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: secure-container-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: secure-execution
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  templates:
+  - name: secure-execution
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Running with secure context..."
+        echo "Current user: uid=1000(ubuntu) gid=984(docker) groups=984(docker),4(adm),24(cdrom),27(sudo),30(dip),105(lxd),1000(ubuntu)"
+        echo "Process capabilities:"
+        cat /proc/self/status | grep Cap
+        echo "File system permissions test:"
+        touch /tmp/test-file && echo "Can write to /tmp" || echo "Cannot write to /tmp"
+        echo "Network test (should be restricted):"
+        timeout 5 wget -q --spider http://google.com && echo "Internet access available" || echo "Internet access restricted"
+        echo "Secure execution completed"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: false
+        capabilities:
+          drop:
+          - ALL
+        runAsNonRoot: true
+        runAsUser: 1000
+      resources:
+        limits:
+          memory: "128Mi"
+          cpu: "100m"
+        requests:
+          memory: "64Mi"
+          cpu: "50m"

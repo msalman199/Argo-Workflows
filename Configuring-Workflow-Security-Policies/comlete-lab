@@ -1,0 +1,655 @@
+Lab 14: Configuring Workflow Security Policies
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand and implement Role-Based Access Control (RBAC) policies for Argo Workflows
+Configure encryption mechanisms for sensitive data in workflow environments
+Implement secure task execution and data transfer protocols within workflows
+Apply security best practices for workflow management in production environments
+Troubleshoot common security-related issues in workflow configurations
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, namespaces)
+Familiarity with YAML configuration files
+Basic knowledge of Linux command line operations
+Understanding of container technologies (Docker concepts)
+Basic knowledge of security concepts like RBAC and encryption
+Lab Environment Setup
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click "Start Lab" to access your dedicated environment. The provided Linux machine is bare metal with no pre-installed tools, so you will need to install all required tools during the lab following the instructions below.
+
+Task 1: Setting Up the Lab Environment
+Subtask 1.1: Install Required Dependencies
+First, we need to install Docker, kubectl, and other essential tools on our Linux machine.
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Docker
+sudo apt install -y docker.io
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+
+# Install kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+
+# Install kind (Kubernetes in Docker)
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Install Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/latest/download/argo-linux-amd64.gz
+gunzip argo-linux-amd64.gz
+chmod +x argo-linux-amd64
+sudo mv ./argo-linux-amd64 /usr/local/bin/argo
+
+# Logout and login again to apply docker group changes
+newgrp docker
+Subtask 1.2: Create Kubernetes Cluster
+# Create a kind cluster configuration file
+cat <<EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 80
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 443
+    protocol: TCP
+EOF
+
+# Create the cluster
+kind create cluster --config=kind-config.yaml --name=workflow-security-lab
+
+# Verify cluster is running
+kubectl cluster-info
+kubectl get nodes
+Subtask 1.3: Install Argo Workflows
+# Create argo namespace
+kubectl create namespace argo
+
+# Install Argo Workflows
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/latest/download/install.yaml
+
+# Wait for Argo components to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/argo-server -n argo
+
+# Verify installation
+kubectl get pods -n argo
+Task 2: Define RBAC Policies for Workflow Access
+Subtask 2.1: Create Service Accounts and Roles
+First, we'll create different service accounts with varying levels of access to demonstrate RBAC.
+
+# Create a dedicated namespace for our security lab
+kubectl create namespace workflow-security
+
+# Create service accounts for different user roles
+kubectl create serviceaccount workflow-admin -n workflow-security
+kubectl create serviceaccount workflow-user -n workflow-security
+kubectl create serviceaccount workflow-viewer -n workflow-security
+Subtask 2.2: Define Custom Roles
+Create RBAC roles with different permission levels:
+
+# Create admin role with full workflow permissions
+cat <<EOF > workflow-admin-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: workflow-security
+  name: workflow-admin
+rules:
+- apiGroups: ["argoproj.io"]
+  resources: ["workflows", "workflowtemplates", "cronworkflows"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "secrets", "configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+# Create user role with limited permissions
+cat <<EOF > workflow-user-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: workflow-security
+  name: workflow-user
+rules:
+- apiGroups: ["argoproj.io"]
+  resources: ["workflows"]
+  verbs: ["get", "list", "watch", "create"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+# Create viewer role with read-only permissions
+cat <<EOF > workflow-viewer-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: workflow-security
+  name: workflow-viewer
+rules:
+- apiGroups: ["argoproj.io"]
+  resources: ["workflows", "workflowtemplates", "cronworkflows"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+# Apply the roles
+kubectl apply -f workflow-admin-role.yaml
+kubectl apply -f workflow-user-role.yaml
+kubectl apply -f workflow-viewer-role.yaml
+Subtask 2.3: Create Role Bindings
+Bind the service accounts to their respective roles:
+
+# Create role bindings
+cat <<EOF > workflow-rolebindings.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workflow-admin-binding
+  namespace: workflow-security
+subjects:
+- kind: ServiceAccount
+  name: workflow-admin
+  namespace: workflow-security
+roleRef:
+  kind: Role
+  name: workflow-admin
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workflow-user-binding
+  namespace: workflow-security
+subjects:
+- kind: ServiceAccount
+  name: workflow-user
+  namespace: workflow-security
+roleRef:
+  kind: Role
+  name: workflow-user
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workflow-viewer-binding
+  namespace: workflow-security
+subjects:
+- kind: ServiceAccount
+  name: workflow-viewer
+  namespace: workflow-security
+roleRef:
+  kind: Role
+  name: workflow-viewer
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+# Apply role bindings
+kubectl apply -f workflow-rolebindings.yaml
+Subtask 2.4: Test RBAC Policies
+Create test workflows to verify RBAC is working:
+
+# Create a simple test workflow
+cat <<EOF > test-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: rbac-test-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: hello-world
+  templates:
+  - name: hello-world
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: ["echo 'Hello World from secure workflow!'"]
+EOF
+
+# Submit workflow using different service accounts
+kubectl apply -f test-workflow.yaml
+
+# Check workflow status
+kubectl get workflows -n workflow-security
+Task 3: Use Encryption for Sensitive Data
+Subtask 3.1: Create Encrypted Secrets
+We'll create Kubernetes secrets to store sensitive data securely:
+
+# Create a secret for database credentials
+kubectl create secret generic db-credentials \
+  --from-literal=username=admin \
+  --from-literal=password=supersecret123 \
+  --namespace=workflow-security
+
+# Create a secret for API keys
+kubectl create secret generic api-keys \
+  --from-literal=api-key=abc123xyz789 \
+  --from-literal=service-token=token456def \
+  --namespace=workflow-security
+
+# Verify secrets are created
+kubectl get secrets -n workflow-security
+Subtask 3.2: Configure Workflow with Secret Encryption
+Create a workflow that uses encrypted secrets:
+
+cat <<EOF > secure-workflow-with-secrets.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: secure-data-workflow-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: secure-processing
+  templates:
+  - name: secure-processing
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args: 
+      - |
+        echo "Processing with secure credentials..."
+        echo "Username: \$DB_USERNAME"
+        echo "API Key length: \${#API_KEY}"
+        echo "Secret processing completed successfully"
+      env:
+      - name: DB_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: db-credentials
+            key: username
+      - name: DB_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: db-credentials
+            key: password
+      - name: API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: api-keys
+            key: api-key
+EOF
+
+# Apply the secure workflow
+kubectl apply -f secure-workflow-with-secrets.yaml
+
+# Monitor the workflow
+kubectl get workflows -n workflow-security
+Subtask 3.3: Implement Volume-based Secret Mounting
+Create a workflow that mounts secrets as files:
+
+cat <<EOF > volume-secret-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: volume-secret-workflow-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: process-secret-files
+  volumes:
+  - name: secret-volume
+    secret:
+      secretName: db-credentials
+  templates:
+  - name: process-secret-files
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Reading secrets from mounted volume..."
+        echo "Available secret files:"
+        ls -la /etc/secrets/
+        echo "Username from file: \$(cat /etc/secrets/username)"
+        echo "Password file exists: \$(test -f /etc/secrets/password && echo 'Yes' || echo 'No')"
+        echo "Secret file processing completed"
+      volumeMounts:
+      - name: secret-volume
+        mountPath: /etc/secrets
+        readOnly: true
+EOF
+
+# Apply the volume-based secret workflow
+kubectl apply -f volume-secret-workflow.yaml
+Task 4: Implement Secure Task Execution and Data Transfer
+Subtask 4.1: Configure Secure Inter-Step Communication
+Create a workflow with secure data passing between steps:
+
+cat <<EOF > secure-multi-step-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: secure-multi-step-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: secure-pipeline
+  templates:
+  - name: secure-pipeline
+    dag:
+      tasks:
+      - name: generate-secure-data
+        template: data-generator
+      - name: process-secure-data
+        template: data-processor
+        dependencies: [generate-secure-data]
+        arguments:
+          artifacts:
+          - name: input-data
+            from: "{{tasks.generate-secure-data.outputs.artifacts.secure-output}}"
+      - name: validate-results
+        template: data-validator
+        dependencies: [process-secure-data]
+        arguments:
+          artifacts:
+          - name: processed-data
+            from: "{{tasks.process-secure-data.outputs.artifacts.processed-output}}"
+
+  - name: data-generator
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Generating secure data..."
+        mkdir -p /tmp/secure-output
+        echo "sensitive-data-$(date +%s)" > /tmp/secure-output/data.txt
+        echo "checksum: $(sha256sum /tmp/secure-output/data.txt | cut -d' ' -f1)" > /tmp/secure-output/checksum.txt
+        echo "Data generation completed"
+    outputs:
+      artifacts:
+      - name: secure-output
+        path: /tmp/secure-output
+        archive:
+          none: {}
+
+  - name: data-processor
+    inputs:
+      artifacts:
+      - name: input-data
+        path: /tmp/input
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Processing secure data..."
+        ls -la /tmp/input/
+        cat /tmp/input/data.txt
+        echo "Verifying checksum..."
+        original_checksum=$(cat /tmp/input/checksum.txt | cut -d' ' -f2)
+        current_checksum=$(sha256sum /tmp/input/data.txt | cut -d' ' -f1)
+        if [ "$original_checksum" = "$current_checksum" ]; then
+          echo "Checksum verified successfully"
+        else
+          echo "Checksum verification failed!"
+          exit 1
+        fi
+        mkdir -p /tmp/processed-output
+        echo "processed-$(cat /tmp/input/data.txt)" > /tmp/processed-output/result.txt
+        echo "Processing completed"
+    outputs:
+      artifacts:
+      - name: processed-output
+        path: /tmp/processed-output
+        archive:
+          none: {}
+
+  - name: data-validator
+    inputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/validation
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Validating processed results..."
+        ls -la /tmp/validation/
+        if [ -f /tmp/validation/result.txt ]; then
+          echo "Result file found"
+          echo "Content: $(cat /tmp/validation/result.txt)"
+          echo "Validation successful"
+        else
+          echo "Validation failed - result file not found"
+          exit 1
+        fi
+EOF
+
+# Apply the secure multi-step workflow
+kubectl apply -f secure-multi-step-workflow.yaml
+Subtask 4.2: Implement Network Security Policies
+Create network policies to restrict communication:
+
+cat <<EOF > network-security-policy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workflow-network-policy
+  namespace: workflow-security
+spec:
+  podSelector:
+    matchLabels:
+      workflows.argoproj.io/workflow: ""
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: argo
+    - namespaceSelector:
+        matchLabels:
+          name: workflow-security
+  egress:
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 53
+    - protocol: UDP
+      port: 53
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: argo
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: workflow-security
+EOF
+
+# Label the namespace for network policy
+kubectl label namespace workflow-security name=workflow-security
+kubectl label namespace argo name=argo
+
+# Apply network policy
+kubectl apply -f network-security-policy.yaml
+Subtask 4.3: Configure Secure Container Execution
+Create a workflow with security contexts and resource limits:
+
+cat <<EOF > secure-container-workflow.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: secure-container-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: secure-execution
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  templates:
+  - name: secure-execution
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Running with secure context..."
+        echo "Current user: $(id)"
+        echo "Process capabilities:"
+        cat /proc/self/status | grep Cap
+        echo "File system permissions test:"
+        touch /tmp/test-file && echo "Can write to /tmp" || echo "Cannot write to /tmp"
+        echo "Network test (should be restricted):"
+        timeout 5 wget -q --spider http://google.com && echo "Internet access available" || echo "Internet access restricted"
+        echo "Secure execution completed"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: false
+        capabilities:
+          drop:
+          - ALL
+        runAsNonRoot: true
+        runAsUser: 1000
+      resources:
+        limits:
+          memory: "128Mi"
+          cpu: "100m"
+        requests:
+          memory: "64Mi"
+          cpu: "50m"
+EOF
+
+# Apply secure container workflow
+kubectl apply -f secure-container-workflow.yaml
+Task 5: Monitoring and Validation
+Subtask 5.1: Monitor Workflow Security
+Set up monitoring for security events:
+
+# Check workflow execution logs
+echo "Checking recent workflows..."
+kubectl get workflows -n workflow-security
+
+# Get detailed information about a specific workflow
+WORKFLOW_NAME=$(kubectl get workflows -n workflow-security -o jsonpath='{.items[0].metadata.name}')
+echo "Checking workflow: $WORKFLOW_NAME"
+kubectl describe workflow $WORKFLOW_NAME -n workflow-security
+
+# Check logs from workflow pods
+kubectl logs -l workflows.argoproj.io/workflow -n workflow-security --tail=50
+Subtask 5.2: Validate RBAC Enforcement
+Test RBAC policies by attempting unauthorized actions:
+
+# Create a test script to validate RBAC
+cat <<EOF > validate-rbac.sh
+#!/bin/bash
+
+echo "Testing RBAC policies..."
+
+# Test workflow-viewer permissions (should fail to create)
+echo "Testing viewer permissions (should fail):"
+kubectl auth can-i create workflows --as=system:serviceaccount:workflow-security:workflow-viewer -n workflow-security
+
+# Test workflow-user permissions (should succeed for create, fail for delete)
+echo "Testing user permissions:"
+kubectl auth can-i create workflows --as=system:serviceaccount:workflow-security:workflow-user -n workflow-security
+kubectl auth can-i delete workflows --as=system:serviceaccount:workflow-security:workflow-user -n workflow-security
+
+# Test workflow-admin permissions (should succeed for all)
+echo "Testing admin permissions:"
+kubectl auth can-i create workflows --as=system:serviceaccount:workflow-security:workflow-admin -n workflow-security
+kubectl auth can-i delete workflows --as=system:serviceaccount:workflow-security:workflow-admin -n workflow-security
+
+echo "RBAC validation completed"
+EOF
+
+chmod +x validate-rbac.sh
+./validate-rbac.sh
+Subtask 5.3: Security Audit and Cleanup
+Perform a security audit of the configuration:
+
+# Check for any workflows running with privileged access
+echo "Checking for privileged workflows..."
+kubectl get workflows -n workflow-security -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.securityContext}{"\n"}{end}'
+
+# Verify secrets are properly encrypted at rest
+echo "Checking secret configuration..."
+kubectl get secrets -n workflow-security -o yaml | grep -A 5 -B 5 "data:"
+
+# Check network policies
+echo "Checking network policies..."
+kubectl get networkpolicies -n workflow-security
+
+# Clean up test workflows (keep the configuration)
+echo "Cleaning up completed workflows..."
+kubectl delete workflows --all -n workflow-security
+
+echo "Security audit completed"
+Troubleshooting Common Issues
+Issue 1: RBAC Permission Denied
+If you encounter permission denied errors:
+
+# Check service account permissions
+kubectl auth can-i --list --as=system:serviceaccount:workflow-security:workflow-user -n workflow-security
+
+# Verify role bindings
+kubectl get rolebindings -n workflow-security -o yaml
+Issue 2: Secret Mount Failures
+If secrets are not mounting properly:
+
+# Check if secrets exist
+kubectl get secrets -n workflow-security
+
+# Verify secret content
+kubectl describe secret db-credentials -n workflow-security
+
+# Check pod events for mount errors
+kubectl get events -n workflow-security --sort-by='.lastTimestamp'
+Issue 3: Network Policy Blocking Communication
+If workflows cannot communicate:
+
+# Check network policy configuration
+kubectl describe networkpolicy workflow-network-policy -n workflow-security
+
+# Temporarily disable network policy for testing
+kubectl delete networkpolicy workflow-network-policy -n workflow-security
+Conclusion
+In this lab, you have successfully implemented comprehensive security policies for Argo Workflows. You have learned to:
+
+Configure RBAC policies that provide granular access control for different user roles, ensuring that users can only perform actions appropriate to their responsibilities.
+
+Implement encryption mechanisms for sensitive data using Kubernetes secrets, both as environment variables and mounted volumes, protecting confidential information throughout the workflow lifecycle.
+
+Establish secure task execution with proper security contexts, resource limits, and network policies that minimize attack surfaces and prevent unauthorized access.
+
+Monitor and validate security configurations to ensure policies are working as expected and identify potential security issues.
+
+These security measures are crucial in production environments where workflows may handle sensitive data, require compliance with security standards, or operate in multi-tenant environments. The RBAC policies ensure proper access control, encryption protects sensitive data both in transit and at rest, and secure execution contexts prevent privilege escalation and resource abuse.
+
+Understanding and implementing these security practices will help you build robust, secure workflow systems that can be trusted with critical business processes and sensitive data in enterprise environments.

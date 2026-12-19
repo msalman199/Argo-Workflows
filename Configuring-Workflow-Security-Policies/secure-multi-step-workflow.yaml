@@ -1,0 +1,99 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: secure-multi-step-
+  namespace: workflow-security
+spec:
+  serviceAccountName: workflow-user
+  entrypoint: secure-pipeline
+  templates:
+  - name: secure-pipeline
+    dag:
+      tasks:
+      - name: generate-secure-data
+        template: data-generator
+      - name: process-secure-data
+        template: data-processor
+        dependencies: [generate-secure-data]
+        arguments:
+          artifacts:
+          - name: input-data
+            from: "{{tasks.generate-secure-data.outputs.artifacts.secure-output}}"
+      - name: validate-results
+        template: data-validator
+        dependencies: [process-secure-data]
+        arguments:
+          artifacts:
+          - name: processed-data
+            from: "{{tasks.process-secure-data.outputs.artifacts.processed-output}}"
+
+  - name: data-generator
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Generating secure data..."
+        mkdir -p /tmp/secure-output
+        echo "sensitive-data-1797657348" > /tmp/secure-output/data.txt
+        echo "checksum: " > /tmp/secure-output/checksum.txt
+        echo "Data generation completed"
+    outputs:
+      artifacts:
+      - name: secure-output
+        path: /tmp/secure-output
+        archive:
+          none: {}
+
+  - name: data-processor
+    inputs:
+      artifacts:
+      - name: input-data
+        path: /tmp/input
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Processing secure data..."
+        ls -la /tmp/input/
+        cat /tmp/input/data.txt
+        echo "Verifying checksum..."
+        original_checksum=
+        current_checksum=
+        if [ "" = "" ]; then
+          echo "Checksum verified successfully"
+        else
+          echo "Checksum verification failed!"
+          exit 1
+        fi
+        mkdir -p /tmp/processed-output
+        echo "processed-" > /tmp/processed-output/result.txt
+        echo "Processing completed"
+    outputs:
+      artifacts:
+      - name: processed-output
+        path: /tmp/processed-output
+        archive:
+          none: {}
+
+  - name: data-validator
+    inputs:
+      artifacts:
+      - name: processed-data
+        path: /tmp/validation
+    container:
+      image: alpine:3.18
+      command: [sh, -c]
+      args:
+      - |
+        echo "Validating processed results..."
+        ls -la /tmp/validation/
+        if [ -f /tmp/validation/result.txt ]; then
+          echo "Result file found"
+          echo "Content: "
+          echo "Validation successful"
+        else
+          echo "Validation failed - result file not found"
+          exit 1
+        fi
