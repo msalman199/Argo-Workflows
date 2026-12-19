@@ -1,0 +1,130 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: large-app-deployment
+  namespace: argo
+spec:
+  entrypoint: deploy-large-app
+  parallelism: 3
+  activeDeadlineSeconds: 7200
+
+  volumeClaimTemplates:
+  - metadata:
+      name: shared-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 10Gi
+
+  templates:
+  - name: deploy-large-app
+    dag:
+      tasks:
+      - name: prepare-environment
+        template: prepare-env
+
+      - name: parallel-build
+        template: build-components
+        dependencies: [prepare-environment]
+        withSequence:
+          count: "10"
+
+      - name: deploy-services
+        template: deploy-service
+        dependencies: [parallel-build]
+        withSequence:
+          count: "5"
+
+      - name: health-check
+        template: health-check
+        dependencies: [deploy-services]
+
+  - name: prepare-env
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Preparing environment for large application deployment"
+        mkdir -p /shared/logs /shared/artifacts /shared/config
+        echo "Environment prepared at $(date)" > /shared/logs/prep.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 100m
+        limits:
+          memory: 256Mi
+          cpu: 200m
+
+  - name: build-components
+    inputs:
+      parameters:
+      - name: component-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Building component {{inputs.parameters.component-id}}"
+        sleep $((RANDOM % 15 + 5))
+        echo "Component {{inputs.parameters.component-id}} built successfully" > /shared/artifacts/component-{{inputs.parameters.component-id}}.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
+
+  - name: deploy-service
+    inputs:
+      parameters:
+      - name: service-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Deploying service {{inputs.parameters.service-id}}"
+        sleep $((RANDOM % 10 + 5))
+        echo "Service {{inputs.parameters.service-id}} deployed at $(date)" >> /shared/logs/deployments.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 400m
+
+  - name: health-check
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Performing health checks on deployed services"
+        sleep 5
+        echo "All services healthy at $(date)" >> /shared/logs/health.log
+        cat /shared/logs/*.log > /shared/final-report.txt || true
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 100m
+        limits:
+          memory: 256Mi
+          cpu: 200m

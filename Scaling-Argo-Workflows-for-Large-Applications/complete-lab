@@ -1,0 +1,664 @@
+Lab 12: Scaling Argo Workflows for Large Applications
+Objectives
+By the end of this lab, you will be able to:
+
+Configure Argo Workflows to handle large-scale workflow execution
+Optimize workflow performance for resource-intensive applications
+Implement workflow parallelization and resource management strategies
+Monitor and troubleshoot large workflow deployments
+Test and validate workflow scaling capabilities under simulated load
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments, namespaces)
+Familiarity with YAML configuration files
+Basic knowledge of containerization and Docker
+Understanding of workflow orchestration concepts (DAGs, dependencies, parallelism)
+Experience with command-line interface operations
+Knowledge of resource management in distributed systems (requests/limits, quotas)
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Install the required tools with the following exact commands:
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Docker
+sudo apt install -y docker.io
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+
+# Install kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+
+# Install kind (Kubernetes in Docker)
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+# Install Argo CLI
+curl -sLO https://github.com/argoproj/argo-workflows/releases/latest/download/argo-linux-amd64.gz
+gunzip argo-linux-amd64.gz
+chmod +x argo-linux-amd64
+sudo mv ./argo-linux-amd64 /usr/local/bin/argo
+
+# Verify installations
+docker --version
+kubectl version --client
+kind version
+argo version
+Deliverable: Terminal output showing version numbers for docker, kubectl, kind, and argo with no "command not found" errors. If docker requires group membership to take effect, log out and back in (or run newgrp docker) before continuing.
+
+Task 1: Configure Argo Workflows to Handle Large Workflows
+Subtask 1.1: Create Kubernetes Cluster with Enhanced Configuration
+Create a Kubernetes cluster optimized for large workflow execution.
+
+# Create kind cluster configuration for scaling
+cat > kind-config.yaml << 'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 80
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 443
+    protocol: TCP
+- role: worker
+  extraMounts:
+  - hostPath: /tmp
+    containerPath: /tmp
+- role: worker
+  extraMounts:
+  - hostPath: /tmp
+    containerPath: /tmp
+EOF
+
+# Create the cluster
+kind create cluster --config=kind-config.yaml --name=argo-scaling
+
+# Verify cluster is running
+kubectl cluster-info --context kind-argo-scaling
+kubectl get nodes
+Install Argo Workflows and configure the workflow controller for large-scale operation:
+
+# Create argo namespace
+kubectl create namespace argo
+
+# Install Argo Workflows
+kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/latest/download/install.yaml
+
+# Wait for Argo components to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/argo-server -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+
+# Verify installation
+kubectl get pods -n argo
+Now apply a tuned workflow controller configuration:
+
+cat > workflow-controller-configmap.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workflow-controller-configmap
+  namespace: argo
+data:
+  config: |
+    parallelism: 100
+    resourceRateLimit:
+      limit: 50
+      burst: 100
+    workflowDefaults:
+      spec:
+        parallelism: 10
+        activeDeadlineSeconds: 3600
+        ttlStrategy:
+          secondsAfterCompletion: 300
+          secondsAfterSuccess: 60
+          secondsAfterFailure: 600
+    executor:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+    qps: 50
+    burst: 100
+    workflowWorkers: 32
+    podWorkers: 32
+EOF
+
+kubectl apply -f workflow-controller-configmap.yaml
+kubectl rollout restart deployment/workflow-controller -n argo
+kubectl wait --for=condition=available --timeout=300s deployment/workflow-controller -n argo
+Deliverable: kubectl get nodes shows one control-plane and two worker nodes in Ready state; kubectl get pods -n argo shows argo-server and workflow-controller pods Running; kubectl get configmap workflow-controller-configmap -n argo -o yaml shows the applied parallelism: 100 setting.
+
+Subtask 1.2: Configure Resource Quotas and Limits
+Set up namespace-level resource governance so that large workflows cannot exhaust the cluster.
+
+cat > argo-resource-quota.yaml << 'EOF'
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: argo-compute-quota
+  namespace: argo
+spec:
+  hard:
+    requests.cpu: "20"
+    requests.memory: 40Gi
+    limits.cpu: "50"
+    limits.memory: 100Gi
+    persistentvolumeclaims: "10"
+    requests.storage: 100Gi
+    count/workflows.argoproj.io: "50"
+    count/workflowtemplates.argoproj.io: "20"
+EOF
+
+kubectl apply -f argo-resource-quota.yaml
+
+cat > argo-limit-range.yaml << 'EOF'
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: argo-limit-range
+  namespace: argo
+spec:
+  limits:
+  - default:
+      cpu: 500m
+      memory: 512Mi
+    defaultRequest:
+      cpu: 100m
+      memory: 128Mi
+    max:
+      cpu: 2000m
+      memory: 4Gi
+    min:
+      cpu: 50m
+      memory: 64Mi
+    type: Container
+  - default:
+      storage: 10Gi
+    max:
+      storage: 50Gi
+    min:
+      storage: 1Gi
+    type: PersistentVolumeClaim
+EOF
+
+kubectl apply -f argo-limit-range.yaml
+
+# Verify resource management
+kubectl describe quota argo-compute-quota -n argo
+kubectl describe limitrange argo-limit-range -n argo
+Deliverable: kubectl describe quota argo-compute-quota -n argo output showing Used counters at zero and Hard limits matching the manifest; kubectl describe limitrange argo-limit-range -n argo showing default/min/max values for containers and PVCs.
+
+Task 2: Optimize Workflow Execution for Large Applications
+Subtask 2.1: Create Resource-Optimized Workflow Templates
+Create a reusable WorkflowTemplate that models a realistic large-application deployment pipeline using a DAG with parallel fan-out stages.
+
+cat > large-app-workflow-template.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: large-app-deployment
+  namespace: argo
+spec:
+  entrypoint: deploy-large-app
+  parallelism: 20
+  activeDeadlineSeconds: 7200
+
+  volumeClaimTemplates:
+  - metadata:
+      name: shared-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 10Gi
+
+  templates:
+  - name: deploy-large-app
+    dag:
+      tasks:
+      - name: prepare-environment
+        template: prepare-env
+
+      - name: parallel-build
+        template: build-components
+        dependencies: [prepare-environment]
+        withSequence:
+          count: "10"
+
+      - name: deploy-services
+        template: deploy-service
+        dependencies: [parallel-build]
+        withSequence:
+          count: "5"
+
+      - name: health-check
+        template: health-check
+        dependencies: [deploy-services]
+
+  - name: prepare-env
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Preparing environment for large application deployment"
+        mkdir -p /shared/logs /shared/artifacts /shared/config
+        echo "Environment prepared at $(date)" > /shared/logs/prep.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 100m
+        limits:
+          memory: 256Mi
+          cpu: 200m
+
+  - name: build-components
+    inputs:
+      parameters:
+      - name: component-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Building component {{inputs.parameters.component-id}}"
+        sleep $((RANDOM % 15 + 5))
+        echo "Component {{inputs.parameters.component-id}} built successfully" > /shared/artifacts/component-{{inputs.parameters.component-id}}.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
+
+  - name: deploy-service
+    inputs:
+      parameters:
+      - name: service-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Deploying service {{inputs.parameters.service-id}}"
+        sleep $((RANDOM % 10 + 5))
+        echo "Service {{inputs.parameters.service-id}} deployed at $(date)" >> /shared/logs/deployments.log
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 400m
+
+  - name: health-check
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Performing health checks on deployed services"
+        sleep 5
+        echo "All services healthy at $(date)" >> /shared/logs/health.log
+        cat /shared/logs/*.log > /shared/final-report.txt || true
+      volumeMounts:
+      - name: shared-data
+        mountPath: /shared
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 100m
+        limits:
+          memory: 256Mi
+          cpu: 200m
+EOF
+
+kubectl apply -f large-app-workflow-template.yaml
+
+# Verify template creation
+argo template list -n argo
+Deliverable: argo template list -n argo shows large-app-deployment. Submit it with argo submit --from workflowtemplate/large-app-deployment -n argo --name large-app-test-1 and confirm with argo get large-app-test-1 -n argo that the DAG progresses through prepare-environment, then 10 parallel parallel-build nodes, then 5 parallel deploy-services nodes, then health-check, ending in Succeeded.
+
+Subtask 2.2: Tune Parallelism and Validate Scaling Behavior
+Adjust the template-level parallelism value and observe how it changes concurrent pod execution, which is the core scaling lever in Argo Workflows.
+
+# Reduce parallelism to 3 and resubmit to compare execution behavior
+argo submit --from workflowtemplate/large-app-deployment -n argo \
+  --name large-app-test-2 \
+  --parameter-file <(echo "{}") \
+  -p '' 2>/dev/null || true
+
+# Use argo submit with an inline parallelism override via a patched copy
+sed 's/parallelism: 20/parallelism: 3/' large-app-workflow-template.yaml > low-parallelism-template.yaml
+kubectl apply -f low-parallelism-template.yaml -n argo
+argo submit --from workflowtemplate/large-app-deployment -n argo --name large-app-test-3
+
+# While it runs, observe concurrently running pods
+kubectl get pods -n argo --field-selector=status.phase=Running -w
+Press Ctrl+C after observing a few iterations, then restore the original template:
+
+kubectl apply -f large-app-workflow-template.yaml
+Deliverable: Compare kubectl get pods -n argo snapshots between large-app-test-1 (parallelism 20) and large-app-test-3 (parallelism 3). You should observe noticeably fewer simultaneously Running build/deploy pods with the low-parallelism template, confirming that the parallelism field directly throttles concurrent task execution regardless of DAG fan-out width.
+
+Task 3: Test Performance Scaling Under Load
+Subtask 3.1: Execute Large-Scale Workflow Tests
+Submit a resource-varied high-performance pipeline and monitor it in real time to validate that resource requests/limits and quotas behave correctly under a wider workload.
+
+cat > high-performance-workflow.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: high-performance-app-
+  namespace: argo
+spec:
+  entrypoint: high-performance-pipeline
+  parallelism: 15
+  activeDeadlineSeconds: 1800
+
+  volumeClaimTemplates:
+  - metadata:
+      name: performance-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 5Gi
+
+  templates:
+  - name: high-performance-pipeline
+    dag:
+      tasks:
+      - name: data-preparation
+        template: prepare-data
+
+      - name: parallel-processing
+        template: process-data-chunk
+        dependencies: [data-preparation]
+        withSequence:
+          count: "12"
+
+      - name: aggregate-results
+        template: aggregate-data
+        dependencies: [parallel-processing]
+
+  - name: prepare-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Preparing dataset for processing"
+        mkdir -p /data/input /data/output
+        for i in $(seq 1 12); do
+          dd if=/dev/urandom of=/data/input/chunk_$i.dat bs=1M count=2 2>/dev/null
+        done
+        echo "Data preparation completed at $(date)"
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
+
+  - name: process-data-chunk
+    inputs:
+      parameters:
+      - name: chunk-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        CHUNK_ID={{inputs.parameters.chunk-id}}
+        echo "Processing chunk $CHUNK_ID"
+        if [ -f "/data/input/chunk_$CHUNK_ID.dat" ]; then
+          sleep $((RANDOM % 10 + 5))
+          cp /data/input/chunk_$CHUNK_ID.dat /data/output/processed_chunk_$CHUNK_ID.dat
+          echo "Chunk $CHUNK_ID processed at $(date)"
+        else
+          echo "Chunk $CHUNK_ID not found"
+          exit 1
+        fi
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 150m
+        limits:
+          memory: 256Mi
+          cpu: 400m
+
+  - name: aggregate-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Aggregating processed chunks"
+        cat /data/output/processed_chunk_*.dat > /data/output/aggregated_data.dat 2>/dev/null || echo "No data to aggregate"
+        echo "Processed chunks: $(ls /data/output/processed_chunk_*.dat 2>/dev/null | wc -l)" > /data/output/aggregation_report.txt
+        cat /data/output/aggregation_report.txt
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
+EOF
+
+# Submit the high-performance workflow
+WORKFLOW_NAME=$(argo submit high-performance-workflow.yaml -n argo --output name)
+echo "High-performance workflow submitted: $WORKFLOW_NAME"
+
+# List all workflows
+argo list -n argo
+
+# Watch execution in real time for up to two minutes
+timeout 120 argo watch "$WORKFLOW_NAME" -n argo || true
+
+# Check final status and logs
+argo get "$WORKFLOW_NAME" -n argo
+argo logs "$WORKFLOW_NAME" -n argo | tail -n 40
+Deliverable: argo get $WORKFLOW_NAME -n argo shows the DAG with data-preparation succeeded, all 12 parallel-processing nodes succeeded, and aggregate-results succeeded, with overall workflow phase Succeeded. The aggregation report logged in argo logs should state Processed chunks: 12.
+
+Subtask 3.2: Create Load Testing Workflow
+Create a dedicated load-testing workflow that stresses CPU, memory, and I/O simultaneously across many parallel tasks, then submit it and validate that the resource quotas from Task 1 are respected (no pods stuck in Pending due to quota rejection beyond expected throttling).
+
+cat > load-test-workflow.yaml << 'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: load-test-
+  namespace: argo
+spec:
+  entrypoint: load-test-pipeline
+  parallelism: 20
+  activeDeadlineSeconds: 900
+
+  templates:
+  - name: load-test-pipeline
+    dag:
+      tasks:
+      - name: cpu-load-test
+        template: cpu-intensive-task
+        withSequence:
+          count: "10"
+
+      - name: memory-load-test
+        template: memory-intensive-task
+        withSequence:
+          count: "8"
+
+      - name: io-load-test
+        template: io-intensive-task
+        withSequence:
+          count: "6"
+
+      - name: generate-load-report
+        template: load-test-report
+        dependencies: [cpu-load-test, memory-load-test, io-load-test]
+
+  - name: cpu-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting CPU intensive task $TASK_ID"
+        timeout 20 sh -c 'yes > /dev/null' || true
+        echo "CPU task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 150m
+          memory: 64Mi
+        limits:
+          cpu: 400m
+          memory: 128Mi
+
+  - name: memory-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting memory intensive task $TASK_ID"
+        for i in $(seq 1 5); do
+          dd if=/dev/zero of=/tmp/memfile_$i bs=5M count=2 2>/dev/null
+        done
+        sleep 10
+        rm -f /tmp/memfile_*
+        echo "Memory task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 250m
+          memory: 384Mi
+
+  - name: io-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting I/O intensive task $TASK_ID"
+        mkdir -p /tmp/io_test_$TASK_ID
+        for i in $(seq 1 10); do
+          dd if=/dev/urandom of=/tmp/io_test_$TASK_ID/file_$i bs=1M count=2 2>/dev/null
+        done
+        for i in $(seq 1 10); do
+          cat /tmp/io_test_$TASK_ID/file_$i > /dev/null
+        done
+        rm -rf /tmp/io_test_$TASK_ID
+        echo "I/O task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: 300m
+          memory: 256Mi
+
+  - name: load-test-report
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "===== ARGO WORKFLOWS LOAD TEST REPORT ====="
+        echo "Test executed at: $(date)"
+        echo "CPU intensive tasks: 10 parallel tasks"
+        echo "Memory intensive tasks: 8 parallel tasks"
+        echo "I/O intensive tasks: 6 parallel tasks"
+        echo "Total parallel tasks: 24"
+        echo "All task categories executed under workflow parallelism=20"
+        echo "===== END OF REPORT ====="
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
+EOF
+
+# Submit load test workflow
+LOAD_TEST_NAME=$(argo submit load-test-workflow.yaml -n argo --output name)
+echo "Load test workflow submitted: $LOAD_TEST_NAME"
+
+# Monitor pod concurrency during the run
+kubectl get pods -n argo --field-selector=status.phase=Running
+
+# Wait for completion and review status
+argo wait "$LOAD_TEST_NAME" -n argo
+argo get "$LOAD_TEST_NAME" -n argo
+
+# Confirm the quota absorbed the load without violations
+kubectl describe quota argo-compute-quota -n argo
+
+# Print the final report step logs
+argo logs "$LOAD_TEST_NAME" -n argo | grep -A 20 "LOAD TEST REPORT"
+Deliverable: argo get $LOAD_TEST_NAME -n argo shows all 24 parallel task nodes (10 CPU + 8 memory + 6 I/O) and the final generate-load-report node completed with phase Succeeded. kubectl describe quota argo-compute-quota -n argo shows Used values staying within the hard limits throughout the run, and the printed load test report block confirms the task counts and parallelism setting used.
+
+Expected Outcomes
+A running kind-based Kubernetes cluster with Argo Workflows tuned for high-parallelism execution, backed by an explicit ResourceQuota and LimitRange.
+Two working workflow definitions (a template-based deployment DAG and a load-testing DAG) that successfully complete with parallel fan-out execution observable via kubectl and argo CLI commands.
+Direct, hands-on evidence of how the parallelism field and Kubernetes resource quotas jointly control how many workflow pods can run concurrently.
+Conclusion
+In this lab, you built a complete large-scale Argo Workflows environment from the ground up: a purpose-configured Kubernetes cluster, a workflow controller tuned for high concurrency, and namespace-level ResourceQuota and LimitRange objects to keep large workloads from overwhelming the cluster. You then designed and executed three distinct DAG-based workflows â�� a reusable deployment template, a high-performance data processing pipeline, and a multi-dimensional CPU/memory/I/O load test â�� and used kubectl and argo CLI tooling to observe how the parallelism setting, container resource requests/limits, and quotas interact to shape real execution behavior. The key takeaway is that scaling Argo Workflows in production is not just about raising a single number: it requires coordinated tuning of controller-level concurrency (workflowWorkers, podWorkers, parallelism), per-workflow and per-template parallelism caps, per-container resource requests/limits, and namespace quotas, combined with active monitoring through argo list, argo get, argo watch, and argo logs to confirm workflows are actually behaving as designed rather than silently queuing or being throttled. Going forward, you can extend this setup by integrating a persistent workflow archive (such as PostgreSQL), adding node-level tolerations and dedicated node pools for high-priority workloads, and layering in Prometheus-based metrics for automated alerting on quota saturation or workflow latency in a real production cluster.

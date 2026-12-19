@@ -1,0 +1,131 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: load-test-
+  namespace: argo
+spec:
+  entrypoint: load-test-pipeline
+  parallelism: 20
+  activeDeadlineSeconds: 900
+
+  templates:
+  - name: load-test-pipeline
+    dag:
+      tasks:
+      - name: cpu-load-test
+        template: cpu-intensive-task
+        withSequence:
+          count: "10"
+
+      - name: memory-load-test
+        template: memory-intensive-task
+        withSequence:
+          count: "8"
+
+      - name: io-load-test
+        template: io-intensive-task
+        withSequence:
+          count: "6"
+
+      - name: generate-load-report
+        template: load-test-report
+        dependencies: [cpu-load-test, memory-load-test, io-load-test]
+
+  - name: cpu-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting CPU intensive task $TASK_ID"
+        timeout 20 sh -c 'yes > /dev/null' || true
+        echo "CPU task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 150m
+          memory: 64Mi
+        limits:
+          cpu: 400m
+          memory: 128Mi
+
+  - name: memory-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting memory intensive task $TASK_ID"
+        for i in $(seq 1 5); do
+          dd if=/dev/zero of=/tmp/memfile_$i bs=5M count=2 2>/dev/null
+        done
+        sleep 10
+        rm -f /tmp/memfile_*
+        echo "Memory task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 250m
+          memory: 384Mi
+
+  - name: io-intensive-task
+    inputs:
+      parameters:
+      - name: task-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        TASK_ID={{inputs.parameters.task-id}}
+        echo "Starting I/O intensive task $TASK_ID"
+        mkdir -p /tmp/io_test_$TASK_ID
+        for i in $(seq 1 10); do
+          dd if=/dev/urandom of=/tmp/io_test_$TASK_ID/file_$i bs=1M count=2 2>/dev/null
+        done
+        for i in $(seq 1 10); do
+          cat /tmp/io_test_$TASK_ID/file_$i > /dev/null
+        done
+        rm -rf /tmp/io_test_$TASK_ID
+        echo "I/O task $TASK_ID completed"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: 300m
+          memory: 256Mi
+
+  - name: load-test-report
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "===== ARGO WORKFLOWS LOAD TEST REPORT ====="
+        echo "Test executed at: $(date)"
+        echo "CPU intensive tasks: 10 parallel tasks"
+        echo "Memory intensive tasks: 8 parallel tasks"
+        echo "I/O intensive tasks: 6 parallel tasks"
+        echo "Total parallel tasks: 24"
+        echo "All task categories executed under workflow parallelism=20"
+        echo "===== END OF REPORT ====="
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi

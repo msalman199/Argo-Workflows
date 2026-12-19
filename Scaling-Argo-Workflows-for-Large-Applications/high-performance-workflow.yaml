@@ -1,0 +1,110 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: high-performance-app-
+  namespace: argo
+spec:
+  entrypoint: high-performance-pipeline
+  parallelism: 15
+  activeDeadlineSeconds: 1800
+
+  volumeClaimTemplates:
+  - metadata:
+      name: performance-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 5Gi
+
+  templates:
+  - name: high-performance-pipeline
+    dag:
+      tasks:
+      - name: data-preparation
+        template: prepare-data
+
+      - name: parallel-processing
+        template: process-data-chunk
+        dependencies: [data-preparation]
+        withSequence:
+          count: "12"
+
+      - name: aggregate-results
+        template: aggregate-data
+        dependencies: [parallel-processing]
+
+  - name: prepare-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Preparing dataset for processing"
+        mkdir -p /data/input /data/output
+        for i in $(seq 1 12); do
+          dd if=/dev/urandom of=/data/input/chunk_$i.dat bs=1M count=2 2>/dev/null
+        done
+        echo "Data preparation completed at $(date)"
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
+
+  - name: process-data-chunk
+    inputs:
+      parameters:
+      - name: chunk-id
+        value: "{{item}}"
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        CHUNK_ID={{inputs.parameters.chunk-id}}
+        echo "Processing chunk $CHUNK_ID"
+        if [ -f "/data/input/chunk_$CHUNK_ID.dat" ]; then
+          sleep $((RANDOM % 10 + 5))
+          cp /data/input/chunk_$CHUNK_ID.dat /data/output/processed_chunk_$CHUNK_ID.dat
+          echo "Chunk $CHUNK_ID processed at $(date)"
+        else
+          echo "Chunk $CHUNK_ID not found"
+          exit 1
+        fi
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 128Mi
+          cpu: 150m
+        limits:
+          memory: 256Mi
+          cpu: 400m
+
+  - name: aggregate-data
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Aggregating processed chunks"
+        cat /data/output/processed_chunk_*.dat > /data/output/aggregated_data.dat 2>/dev/null || echo "No data to aggregate"
+        echo "Processed chunks: $(ls /data/output/processed_chunk_*.dat 2>/dev/null | wc -l)" > /data/output/aggregation_report.txt
+        cat /data/output/aggregation_report.txt
+      volumeMounts:
+      - name: performance-data
+        mountPath: /data
+      resources:
+        requests:
+          memory: 256Mi
+          cpu: 200m
+        limits:
+          memory: 512Mi
+          cpu: 500m
