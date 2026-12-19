@@ -1,0 +1,134 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: parameter-passing-
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+    - name: service-name
+      value: "web-service"
+    - name: version
+      value: "1.0.0"
+  templates:
+  - name: main
+    inputs:
+      parameters:
+      - name: service-name
+      - name: version
+    dag:
+      tasks:
+      - name: parse-config
+        template: config-parser
+        arguments:
+          parameters:
+          - name: service
+            value: "{{inputs.parameters.service-name}}"
+      - name: generate-manifest
+        template: manifest-generator
+        dependencies: [parse-config]
+        arguments:
+          parameters:
+          - name: service
+            value: "{{inputs.parameters.service-name}}"
+          - name: version
+            value: "{{inputs.parameters.version}}"
+          - name: database
+            value: "{{tasks.parse-config.outputs.parameters.database}}"
+          - name: cache
+            value: "{{tasks.parse-config.outputs.parameters.cache}}"
+      - name: validate-manifest
+        template: manifest-validator
+        dependencies: [generate-manifest]
+        arguments:
+          parameters:
+          - name: manifest-content
+            value: "{{tasks.generate-manifest.outputs.parameters.manifest}}"
+          - name: service
+            value: "{{inputs.parameters.service-name}}"
+  - name: config-parser
+    inputs:
+      parameters:
+      - name: service
+    outputs:
+      parameters:
+      - name: database
+        valueFrom:
+          path: /tmp/database.txt
+      - name: cache
+        valueFrom:
+          path: /tmp/cache.txt
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Parsing configuration for {{inputs.parameters.service}}"
+        echo "postgresql" > /tmp/database.txt
+        echo "redis" > /tmp/cache.txt
+        echo "Configuration parsed successfully"
+  - name: manifest-generator
+    inputs:
+      parameters:
+      - name: service
+      - name: version
+      - name: database
+      - name: cache
+    outputs:
+      parameters:
+      - name: manifest
+        valueFrom:
+          path: /tmp/manifest.yaml
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        cat > /tmp/manifest.yaml << MANIFEST
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: {{inputs.parameters.service}}
+          labels:
+            app: {{inputs.parameters.service}}
+            version: {{inputs.parameters.version}}
+        spec:
+          replicas: 3
+          template:
+            spec:
+              containers:
+              - name: {{inputs.parameters.service}}
+                image: {{inputs.parameters.service}}:{{inputs.parameters.version}}
+                env:
+                - name: DATABASE_TYPE
+                  value: {{inputs.parameters.database}}
+                - name: CACHE_TYPE
+                  value: {{inputs.parameters.cache}}
+        MANIFEST
+        echo "Manifest generated successfully"
+        cat /tmp/manifest.yaml
+  - name: manifest-validator
+    inputs:
+      parameters:
+      - name: manifest-content
+      - name: service
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Validating manifest for {{inputs.parameters.service}}"
+        if echo "{{inputs.parameters.manifest-content}}" | grep -q "apiVersion"; then
+          echo "PASS: API version found"
+        else
+          echo "FAIL: API version missing"
+          exit 1
+        fi
+        if echo "{{inputs.parameters.manifest-content}}" | grep -q "{{inputs.parameters.service}}"; then
+          echo "PASS: Service name found in manifest"
+        else
+          echo "FAIL: Service name missing from manifest"
+          exit 1
+        fi
+        echo "Manifest validation completed successfully"

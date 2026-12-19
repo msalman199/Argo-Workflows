@@ -1,0 +1,45 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: basic-parameters-
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+    - name: message
+      value: "Hello World"
+    - name: count
+      value: "3"
+    - name: delay
+      value: "2"
+  templates:
+  - name: main
+    inputs:
+      parameters:
+      - name: message
+      - name: count
+      - name: delay
+    steps:
+    - - name: print-message
+        template: print-template
+        arguments:
+          parameters:
+          - name: message
+            value: "{{inputs.parameters.message}}"
+          - name: iteration
+            value: "{{item}}"
+          - name: delay
+            value: "{{inputs.parameters.delay}}"
+        withSequence:
+          count: "{{inputs.parameters.count}}"
+  - name: print-template
+    inputs:
+      parameters:
+      - name: message
+      - name: iteration
+      - name: delay
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args: ["echo 'Iteration {{inputs.parameters.iteration}}: {{inputs.parameters.message}}' && sleep {{inputs.parameters.delay}}"]

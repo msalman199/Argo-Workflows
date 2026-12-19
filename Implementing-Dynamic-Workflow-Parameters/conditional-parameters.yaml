@@ -1,0 +1,82 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: conditional-parameters-
+  namespace: argo
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+    - name: environment
+      value: "development"
+    - name: run-tests
+      value: "true"
+    - name: deploy-enabled
+      value: "false"
+  templates:
+  - name: main
+    inputs:
+      parameters:
+      - name: environment
+      - name: run-tests
+      - name: deploy-enabled
+    dag:
+      tasks:
+      - name: build
+        template: build-task
+        arguments:
+          parameters:
+          - name: env
+            value: "{{inputs.parameters.environment}}"
+      - name: test
+        template: test-task
+        dependencies: [build]
+        when: "{{inputs.parameters.run-tests}} == true"
+        arguments:
+          parameters:
+          - name: env
+            value: "{{inputs.parameters.environment}}"
+      - name: deploy
+        template: deploy-task
+        dependencies: [build]
+        when: "{{inputs.parameters.deploy-enabled}} == true"
+        arguments:
+          parameters:
+          - name: env
+            value: "{{inputs.parameters.environment}}"
+  - name: build-task
+    inputs:
+      parameters:
+      - name: env
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Building application for {{inputs.parameters.env}} environment"
+        sleep 1
+        echo "Build completed successfully"
+  - name: test-task
+    inputs:
+      parameters:
+      - name: env
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Running tests for {{inputs.parameters.env}} environment"
+        sleep 1
+        echo "All tests passed"
+  - name: deploy-task
+    inputs:
+      parameters:
+      - name: env
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+      - |
+        echo "Deploying to {{inputs.parameters.env}} environment"
+        sleep 1
+        echo "Deployment completed successfully"
