@@ -1,0 +1,35 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: failing-dependency-
+  namespace: argo
+spec:
+  entrypoint: dependency-failure
+  templates:
+  - name: dependency-failure
+    steps:
+    - - name: setup-step
+        template: setup-task
+    - - name: dependent-step
+        template: dependent-task
+
+  - name: setup-task
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Setting up prerequisites"
+          sleep 2
+          echo "Setup failed - missing configuration"
+          exit 1
+
+  - name: dependent-task
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Processing data..."
+          sleep 3
+          echo "Task completed successfully"

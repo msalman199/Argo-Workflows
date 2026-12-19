@@ -1,0 +1,18 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: failing-timeout-
+  namespace: argo
+spec:
+  entrypoint: timeout-failure
+  templates:
+  - name: timeout-failure
+    container:
+      image: alpine:latest
+      command: [sh, -c]
+      args:
+        - |
+          echo "Starting long-running task"
+          sleep 120
+          echo "Task completed (this won't be reached)"
+    activeDeadlineSeconds: 30

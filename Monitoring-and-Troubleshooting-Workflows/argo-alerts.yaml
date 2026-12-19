@@ -1,0 +1,28 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-workflows-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+  - name: argo-workflows
+    rules:
+    - alert: ArgoWorkflowFailed
+      expr: argo_workflows_count{status="Failed"} > 0
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Argo Workflow(s) have failed"
+        description: "There are {{ $value }} failed workflow(s) in namespace {{ $labels.namespace }}."
+
+    - alert: ArgoWorkflowControllerDown
+      expr: up{job="argo-workflows"} == 0
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Argo Workflow Controller metrics endpoint is unreachable"
+        description: "Prometheus has not been able to scrape the argo-workflows target for over 1 minute."
